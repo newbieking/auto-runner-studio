@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import mimetypes
+import sys
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -16,7 +17,7 @@ import cv2
 import numpy as np
 
 from studio.contract import validate_roi, validate_scales
-from studio.lab.projects import LabProject, LabProjects, ProjectError, resolve_under
+from studio.lab.projects import LabProjects, ProjectError, resolve_under
 from studio.lab.store import (
     asset_references,
     editor_nodes,
@@ -29,6 +30,7 @@ from studio.plugin import GamePlugin, load_plugin
 
 BASE_DIR = Path(__file__).resolve().parent
 UI_DIR = BASE_DIR / "ui"
+DEFAULT_DATA_DIR = BASE_DIR.parents[1] / "data" / "lab"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 12_000_000
 
@@ -138,23 +140,15 @@ class LabServer(ThreadingHTTPServer):
     def __init__(
         self,
         address: tuple[str, int],
-        corpus_root: Path,
-        template_root: Path,
-        review_path: Path,
-        config_path: Path,
         *,
-        projects_root: Path = BASE_DIR / "projects",
+        data_root: Path | None = None,
         plugin: GamePlugin | None = None,
     ) -> None:
         super().__init__(address, LabHandler)
         self.plugin = plugin
         self.rule_keys = plugin.config_rule_keys() if plugin is not None else ()
-        legacy_name = plugin.lab_legacy_name() if plugin is not None else "原有工作区"
         self.projects = LabProjects(
-            projects_root,
-            LabProject("legacy", legacy_name, True,
-                       corpus_root.resolve(), template_root.resolve(),
-                       review_path.resolve(), config_path.resolve()),
+            data_root if data_root is not None else DEFAULT_DATA_DIR,
             rule_keys=self.rule_keys,
         )
         self.workspace_lock = RLock()
@@ -437,25 +431,32 @@ class LabHandler(BaseHTTPRequestHandler):
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline template matching web lab")
-    parser.add_argument("--port", type=int, default=8765)
-    parser.add_argument("--corpus", type=Path, required=True, help="Screenshot corpus directory")
-    parser.add_argument("--templates", type=Path, required=True, help="Template image directory")
-    parser.add_argument("--review-file", type=Path, required=True, help="Draft workspace JSON")
-    parser.add_argument("--config", type=Path, required=True, help="Production node contract JSON")
-    parser.add_argument("--projects-dir", type=Path, default=BASE_DIR / "projects")
+    parser.add_argument("--port", type=int, default=8765, help="Local HTTP port (default: 8765)")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=DEFAULT_DATA_DIR,
+        help="Project data root; each project lives in its own subdirectory "
+        "(default: <repo>/data/lab)",
+    )
     parser.add_argument("--plugin", help="Game plugin module path or .py file exposing PLUGIN")
     args = parser.parse_args(argv)
 
-    server = LabServer(
-        ("127.0.0.1", args.port),
-        corpus_root=args.corpus,
-        template_root=args.templates,
-        review_path=args.review_file,
-        config_path=args.config,
-        projects_root=args.projects_dir,
-        plugin=load_plugin(args.plugin),
-    )
-    print(f"[WEB LAB] http://127.0.0.1:{args.port}")
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+
+    try:
+        plugin = load_plugin(args.plugin)
+    except (ImportError, OSError, ValueError, SyntaxError) as exc:
+        parser.error(f"--plugin could not be loaded: {exc}")
+
+    try:
+        server = LabServer(("127.0.0.1", args.port), data_root=args.data_dir, plugin=plugin)
+    except OSError as exc:
+        print(f"[WEB LAB] Cannot listen on 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
+        return 1
+    print(f"[WEB LAB] http://127.0.0.1:{server.server_address[1]}")
+    print(f"[WEB LAB] Project data: {args.data_dir.resolve()}")
     print("[WEB LAB] Local offline matching only; no CDP input is sent.")
     try:
         server.serve_forever()

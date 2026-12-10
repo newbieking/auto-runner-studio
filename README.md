@@ -66,9 +66,7 @@ uv run auto-runner --config <JSON> --templates <目录> [--plugin <模块或 .py
     --live [--port 9222] [--url-contains <页面 URL 片段>] [--max-steps 50] `
     [--debug-dir <目录>] [--shots <目录>]
 
-uv run auto-runner-lab --corpus <截图语料目录> --templates <目录> `
-    --review-file <草稿 JSON> --config <生产配置 JSON> `
-    [--projects-dir <目录>] [--port 8765] [--plugin <模块或 .py>]
+uv run auto-runner-lab [--data-dir <项目数据根目录>] [--port 8765] [--plugin <模块或 .py 文件>]
 ```
 
 要点：
@@ -77,6 +75,73 @@ uv run auto-runner-lab --corpus <截图语料目录> --templates <目录> `
 - `--max-steps 0` 表示不限步数，安全停止、认证页停止与看门狗仍然生效。
 - `--url-contains` 只匹配可调试的 `page` target，按完整 URL 做不区分大小写的子串匹配，必须恰好命中一个页面；未命中或命中多个都会在建立连接与发送输入之前报错。参数不能为空。不传时由插件提供默认值，平台本身不猜测页面：存在多个可调试页面且没有过滤器时直接报错。
 - Lab 只监听 `127.0.0.1`，只做本地匹配，不发送 CDP 输入。
+
+### auto-runner 使用说明
+
+两种运行模式，二选一：`--dry-run` 离线识别，`--live` 实机运行；都不提供时只打印帮助并以退出码 1 结束，同时提供时优先 `--dry-run`：
+
+```powershell
+uv run auto-runner --config <JSON> --templates <目录> [--plugin <模块或 .py>] --dry-run <PNG 文件或目录>
+
+uv run auto-runner --config <JSON> --templates <目录> [--plugin <模块或 .py>] --live `
+    [--port 9222] [--url-contains <页面 URL 片段>] [--max-steps 50] `
+    [--debug-dir <目录>] [--shots <目录>]
+```
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `--config` | 是 | 节点契约 JSON（v3 或旧版，自动迁移） |
+| `--templates` | 是 | 模板图片目录 |
+| `--plugin` | 否 | 游戏插件（点分模块或 `.py`），提供规则键、默认页过滤与动作钩子 |
+| `--dry-run` | 二选一 | 离线识别：PNG 文件，或目录下所有 `*.png`；打印每帧状态/动作/坐标/命中分数，不连 Chrome、不发输入 |
+| `--live` | 二选一 | 通过 CDP 连接 Chrome 实机运行 |
+| `--port` | 否 | Chrome CDP 端口，默认 `9222` |
+| `--url-contains` | 否 | 按 URL 子串（不区分大小写）选择唯一可调试 `page`；不传时由插件提供默认值，存在多个页面且无过滤器时报错 |
+| `--max-steps` | 否 | 实机循环上限，默认 `50`；`0` 为不限（安全停止、认证页停止与看门狗仍然生效） |
+| `--debug-dir` | 否 | 调试输出目录，默认 `captures/auto_runner_debug`，写入 `events.jsonl` 与看门狗截图 |
+| `--shots` | 否 | 实机模式：状态变化时保存关键帧 PNG |
+
+示例：
+
+```powershell
+uv run auto-runner --config .\config.json --templates .\templates --dry-run .\captures\shot.png
+
+uv run auto-runner --config .\config.json --templates .\templates --live `
+    --url-contains "game" --max-steps 100 --shots .\captures\shots
+```
+
+要点：
+
+- 实机启动时会把视口固定为配置中的 `expected_viewport`（缺省 1264×765），并在第一步前完成布局与校准坐标变换。
+- `--dry-run` 会先打印已加载的模板列表，读图失败的帧标记为 `[SKIP]` 后继续。
+- 各退出码含义见「安全与退出码」小节。
+
+### Lab 使用说明
+
+所有项目数据默认隔离保存在仓库根下的 `data/lab/`（已被 `.gitignore` 忽略，不会污染工作树）：
+
+```powershell
+uv run auto-runner-lab [--data-dir <项目数据根目录>] [--port 8765] [--plugin <模块或 .py 文件>]
+```
+
+| 参数 | 必填 | 说明 |
+| --- | --- | --- |
+| `--data-dir` | 否 | 项目数据根目录，默认 `<仓库根>/data/lab`；每个项目一个子目录，首次新建项目时自动创建 |
+| `--port` | 否 | 监听端口，默认 `8765`，取值 1–65535 |
+| `--plugin` | 否 | 游戏插件（点分模块或 `.py`），用于规则键校验 |
+
+**项目隔离**：每个项目完全独立保存在 `<data-dir>/<项目 ID>/` 下：
+
+| 路径 | 内容 |
+| --- | --- |
+| `screenshots/` | 项目截图语料与上传的测试画面（在 `uploads/` 子目录） |
+| `templates/` | 项目模板图片与上传的模板（在 `uploads/` 子目录） |
+| `draft.json` | 草稿工作区 |
+| `production.json` | 生产配置（导出目标） |
+| `project.json` | 项目元数据（名称等） |
+| `.history/` | 保存时的草稿与生产配置快照 |
+
+启动时校验端口与插件，失败直接退出；端口无法监听时报错退出。启动后终端打印实际监听地址与项目数据目录。按 `Ctrl+C` 退出。
 
 ## 插件接口
 
@@ -90,7 +155,6 @@ uv run auto-runner-lab --corpus <截图语料目录> --templates <目录> `
 | `idle_states()` | 计入全局空闲预算的状态集合 |
 | `stop_url_markers()` | 触发人工登录停止的 URL 片段 |
 | `default_url_contains()` | 未传 `--url-contains` 时的默认页面过滤值 |
-| `lab_legacy_name()` | Lab 中原有工作区的显示名 |
 | `before_state_rule(ctx)` | 状态规则命中后的优先覆盖动作 |
 | `rule_handler(action)` | 规则动作处理器；返回 `None` 表示该动作未被插件接管 |
 | `action_handler(kind)` | 运行期动作处理器；返回退出码则结束运行，返回 `None` 继续循环 |
@@ -149,10 +213,6 @@ PLUGIN = MyPlugin()
 | 2 | 检测到认证/验证码页面 |
 | 3 | 看门狗或全局空闲预算触发 |
 | 4 | 拒绝黑名单内的点击或输入序列 |
-
-## 与游戏项目的关系
-
-游戏复现项目位于 `D:\dev\active\drive-isekai`，其中的 `tools/auto_runner/drive_isekai/` 是本平台的一个插件包，`runner.py` 与 `web_lab.py` 是注入游戏默认参数后的薄入口。游戏入口通过环境变量 `AUTO_RUNNER_STUDIO`（默认 `D:\github\auto-runner-studio`）把本仓库根目录加入模块搜索路径，因此**不要求安装本包**；本仓库的 uv 配置用于平台自身的开发与测试。
 
 ## 开发约定
 

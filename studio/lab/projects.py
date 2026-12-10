@@ -39,21 +39,20 @@ def project_id(value: str) -> str:
             return value
     except (ValueError, AttributeError):
         pass
-    raise ProjectError("Invalid project ID; use a canonical UUID or legacy")
+    raise ProjectError("Invalid project ID; use a canonical UUID")
 
 
 @dataclass(frozen=True)
 class LabProject:
     id: str
     name: str
-    legacy: bool
     corpus_root: Path
     template_root: Path
     review_path: Path
     config_path: Path
 
     def summary(self) -> dict[str, Any]:
-        return {"id": self.id, "name": self.name, "legacy": self.legacy}
+        return {"id": self.id, "name": self.name}
 
     def check_paths(self) -> None:
         # Fixed storage entries may not alias another project (including junctions).
@@ -70,9 +69,8 @@ class LabProject:
 class LabProjects:
     """Call discovery/creation under the server's workspace lock."""
 
-    def __init__(self, root: Path, legacy: LabProject, *, rule_keys: Iterable[str] = ()) -> None:
+    def __init__(self, root: Path, *, rule_keys: Iterable[str] = ()) -> None:
         self.root = root.resolve()
-        self.legacy = legacy
         self.rule_keys = tuple(rule_keys)
 
     def _directory(self, identity: str) -> Path:
@@ -84,11 +82,6 @@ class LabProjects:
         return directory
 
     def get(self, identity: str) -> LabProject:
-        if identity == "legacy":
-            if not self.legacy.config_path.exists():
-                raise ProjectError("Unknown project", 404)
-            self.legacy.check_paths()
-            return self.legacy
         directory = self._directory(identity)
         metadata = directory / "project.json"
         if metadata.resolve() != metadata:
@@ -96,11 +89,11 @@ class LabProjects:
         if not metadata.is_file():
             raise ProjectError("Unknown project", 404)
         data = json.loads(metadata.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("id") != identity or data.get("legacy") is not False:
+        if not isinstance(data, dict) or data.get("id") != identity:
             raise ProjectError("Invalid project metadata")
-        project = LabProject(identity, project_name(data.get("name")), False,
+        project = LabProject(identity, project_name(data.get("name")),
                              directory / "screenshots", directory / "templates",
-                             directory / "workspace.json", directory / "config.json")
+                             directory / "draft.json", directory / "production.json")
         project.check_paths()
         if not (project.config_path.is_file() and project.review_path.is_file()
                 and project.corpus_root.is_dir() and project.template_root.is_dir()):
@@ -109,8 +102,6 @@ class LabProjects:
 
     def list(self) -> list[dict[str, Any]]:
         projects = []
-        if self.legacy.config_path.exists():
-            projects.append(self.get("legacy").summary())
         if self.root.resolve() != self.root:
             raise ProjectError("Projects directory must not be a symlink alias")
         if self.root.is_dir():
@@ -133,14 +124,14 @@ class LabProjects:
         directory.mkdir()
         (directory / "templates").mkdir()
         (directory / "screenshots").mkdir()
-        (directory / "config.json").write_text("{}\n", encoding="utf-8")
+        (directory / "production.json").write_text("{}\n", encoding="utf-8")
         workspace = json.dumps(
             migrate_config({}, rule_keys=self.rule_keys), ensure_ascii=False, indent=2
         ) + "\n"
-        (directory / "workspace.json").write_text(workspace, encoding="utf-8")
-        project = LabProject(identity, name, False, directory / "screenshots",
-                             directory / "templates", directory / "workspace.json",
-                             directory / "config.json")
+        (directory / "draft.json").write_text(workspace, encoding="utf-8")
+        project = LabProject(identity, name, directory / "screenshots",
+                             directory / "templates", directory / "draft.json",
+                             directory / "production.json")
         # Publish only after every storage entry has been written successfully.
         temporary = directory / ".project.json.tmp"
         temporary.write_text(json.dumps(project.summary(), ensure_ascii=False) + "\n", encoding="utf-8")

@@ -69,9 +69,6 @@ class GamePlugin:
     def default_url_contains(self) -> str | None:
         return None
 
-    def lab_legacy_name(self) -> str:
-        return "原有工作区"
-
     def before_state_rule(self, ctx: RuleContext) -> PlannedAction | None:
         return None
 

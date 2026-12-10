@@ -751,7 +751,7 @@ async function bootstrap() {
     $("#projectList").innerHTML = projects.length ? projects.map((project) => `
       <button class="panel project-card" type="button" data-project-id="${escapeHtml(project.id)}">
         <strong>${escapeHtml(project.name)}</strong>
-        <span>${project.legacy ? "原有配置与资源保留在原路径，不自动搬移" : "独立节点 · 模板 · 测试画面 · 历史快照"}</span>
+        <span>独立节点 · 模板 · 测试画面 · 历史快照</span>
         <span class="project-open">进入项目 →</span>
       </button>
     `).join("") : '<p class="muted">还没有项目。创建第一个项目后即可配置匹配节点。</p>';

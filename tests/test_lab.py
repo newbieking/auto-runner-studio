@@ -144,27 +144,9 @@ class WorkspaceApiTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
-        root = Path(self.temp.name)
-        self.config_path = root / "production.json"
-        self.workspace_path = root / "draft.json"
-        self.templates = root / "templates"
-        self.templates.mkdir()
-        self.corpus = root / "corpus"
-        self.corpus.mkdir()
-        cv2.imwrite(str(self.templates / "button.png"), np.arange(192, dtype=np.uint8).reshape(8, 8, 3))
-        self.config = {
-            "expected_viewport": {"width": 1264, "height": 765},
-            "condition_nodes": {"button": {"template": "button", "threshold": 0.8}},
-            "automation_nodes": [{"id": "continue", "name": "Continue", "condition": "button", "input_nodes": [
-                {"action": "click", "position": "fixed", "x": 300, "y": 400, "space": "screen", "wait_sec": 0.1}
-            ]}],
-            "safety_blacklist_regions": [{"name": "purchase", "roi": [500, 500, 600, 600]}],
-        }
-        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
-        self.original = self.config_path.read_bytes()
-        self.projects_root = root / "projects"
-        self.server = LabServer(("127.0.0.1", 0), self.corpus, self.templates, self.workspace_path, self.config_path,
-                                projects_root=self.projects_root)
+        self.temp_root = Path(self.temp.name)
+        self.projects_root = self.temp_root / "data"
+        self.server = LabServer(("127.0.0.1", 0), data_root=self.projects_root)
         self.thread = threading.Thread(target=self.server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
         self.thread.start()
         self.addCleanup(self.close_server)
@@ -175,7 +157,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def request(self, path, data=None, *, project="legacy"):
+    def request(self, path, data=None, *, project=None):
         if project is not None and path != "/api/projects":
             path += ("&" if "?" in path else "?") + urllib.parse.urlencode({"project": project})
         request = urllib.request.Request(self.url + path, data=None if data is None else json.dumps(data).encode(),
@@ -185,11 +167,6 @@ class WorkspaceApiTests(unittest.TestCase):
                 return response.status, json.load(response)
         except urllib.error.HTTPError as error:
             return error.code, json.load(error)
-
-    def draft(self):
-        status, data = self.request("/api/bootstrap")
-        self.assertEqual(status, 200)
-        return {"nodes": data["nodes"], "revision": data["revision"]}
 
     def create_project(self, name):
         status, data = self.request("/api/projects", {"name": name})
@@ -210,17 +187,43 @@ class WorkspaceApiTests(unittest.TestCase):
         with urllib.request.urlopen(request, timeout=5) as response:
             return json.load(response)["path"]
 
-    def test_projects_require_explicit_selection_and_preserve_legacy_files(self):
+    def project_path(self, project):
+        return self.projects_root / project
+
+    def production_config(self):
+        return {
+            "expected_viewport": {"width": 1264, "height": 765},
+            "condition_nodes": {"button": {"template": "button.png", "threshold": 0.8}},
+            "automation_nodes": [{"id": "continue", "name": "Continue", "condition": "button", "input_nodes": [
+                {"action": "click", "position": "fixed", "x": 300, "y": 400, "space": "screen", "wait_sec": 0.1}
+            ]}],
+            "safety_blacklist_regions": [{"name": "purchase", "roi": [500, 500, 600, 600]}],
+        }
+
+    def write_production(self, project, config):
+        (self.project_path(project) / "production.json").write_text(json.dumps(config), encoding="utf-8")
+
+    def seed_project(self, project, config):
+        self.write_production(project, config)
+        (self.project_path(project) / "draft.json").write_text(
+            json.dumps(migrate_config(config), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+    def configured_project(self, name="Fixture"):
+        project = self.create_project(name)
+        cv2.imwrite(str(self.project_path(project) / "templates" / "button.png"),
+                    np.arange(192, dtype=np.uint8).reshape(8, 8, 3))
+        self.seed_project(project, self.production_config())
+        return project
+
+    def test_projects_require_explicit_selection(self):
         status, listing = self.request("/api/projects")
         self.assertEqual(status, 200)
-        self.assertEqual([p["id"] for p in listing["projects"]], ["legacy"])
-        self.assertFalse(self.projects_root.exists())
+        self.assertEqual(listing["projects"], [])
         for endpoint in ("/api/bootstrap", "/api/export", "/templates/button.png"):
-            self.assertIn(self.request(endpoint, project=None)[0], (400, 404))
+            self.assertIn(self.request(endpoint)[0], (400, 404))
         for endpoint in ("/api/workspace", "/api/workspace/validate", "/api/assets/delete", "/api/match", "/api/conditions/test"):
-            self.assertIn(self.request(endpoint, {}, project=None)[0], (400, 404))
-        self.assertFalse(self.workspace_path.exists())
-        self.assertEqual(self.config_path.read_bytes(), self.original)
+            self.assertIn(self.request(endpoint, {})[0], (400, 404))
+        self.assertFalse(self.projects_root.exists())
 
     def test_create_blank_projects_and_reject_invalid_or_duplicate_names(self):
         project = self.create_project("  项目 A  ")
@@ -234,8 +237,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual((data["nodes"], data["templates"], data["corpus"]), ([], [], []))
         exported = self.request("/api/export", project=project)[1]["document"]
         self.assertEqual(exported, migrate_config({}))
-        self.assertTrue((self.projects_root / project / "workspace.json").is_file())
-        self.assertEqual(self.config_path.read_bytes(), self.original)
+        self.assertTrue((self.project_path(project) / "draft.json").is_file())
 
     def test_project_revisions_cannot_be_reused_across_identical_empty_projects(self):
         first, second = self.create_project("First"), self.create_project("Second")
@@ -286,25 +288,21 @@ class WorkspaceApiTests(unittest.TestCase):
         other = self.request("/api/bootstrap", project=second)[1]
         self.assertEqual((other["nodes"], other["templates"], other["corpus"]), ([], [], []))
         self.assertEqual(self.request("/api/assets/delete", {"kind": "template", "path": template}, project=second)[0], 400)
-        self.assertTrue((self.projects_root / first / "templates" / template).exists())
-        self.assertTrue((self.projects_root / first / ".history").exists())
-        self.assertFalse((self.projects_root / second / ".history").exists())
+        self.assertTrue((self.project_path(first) / "templates" / template).exists())
+        self.assertTrue((self.project_path(first) / ".history").exists())
+        self.assertFalse((self.project_path(second) / ".history").exists())
         self.assertEqual(self.request("/api/export", project=second)[1]["document"]["condition_nodes"], {})
-        self.assertEqual(self.config_path.read_bytes(), self.original)
 
-    def test_fresh_install_has_no_implicit_project(self):
-        self.config_path.unlink()
+    def test_fresh_install_has_no_projects_until_created(self):
         self.assertEqual(self.request("/api/projects")[1]["projects"], [])
         self.assertFalse(self.projects_root.exists())
         project = self.create_project("First project")
         self.assertEqual(self.project_draft(project)["nodes"], [])
         self.assertEqual(len(self.request("/api/projects")[1]["projects"]), 1)
-        self.assertFalse(self.config_path.exists())
 
     def test_projects_survive_server_restart(self):
         project = self.create_project("Persistent project")
-        with LabServer(("127.0.0.1", 0), self.corpus, self.templates, self.workspace_path, self.config_path,
-                       projects_root=self.projects_root) as restarted:
+        with LabServer(("127.0.0.1", 0), data_root=self.projects_root) as restarted:
             thread = threading.Thread(target=restarted.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
             thread.start()
             try:
@@ -319,141 +317,158 @@ class WorkspaceApiTests(unittest.TestCase):
                 thread.join(timeout=2)
 
     def test_project_selection_rejects_ambiguous_query(self):
-        self.assertEqual(self.request("/api/bootstrap?project=legacy", project="legacy")[0], 400)
+        project = self.create_project("Ambiguous")
+        self.assertEqual(self.request(f"/api/bootstrap?project={project}", project=project)[0], 400)
 
-    def test_unknown_or_traversing_project_never_falls_back_to_legacy(self):
-        for project in ("missing", "../legacy", "%2e%2e", "", "0" * 32):
+    def test_unknown_or_traversing_project_is_rejected(self):
+        for project in ("missing", "../escape", "%2e%2e", "", "0" * 32):
             with self.subTest(project=project):
                 self.assertIn(self.request("/api/bootstrap", project=project)[0], (400, 404))
                 self.assertIn(self.request("/api/workspace", {"nodes": []}, project=project)[0], (400, 404))
-        self.assertFalse(self.workspace_path.exists())
-        self.assertEqual(self.config_path.read_bytes(), self.original)
 
     def test_save_export_and_runtime_load_share_one_contract(self):
         from studio.conditions import ConditionSnapshot
         from studio.runtime import AutoRunner
         from studio.vision import MatchResult
-        draft = self.draft()
+
+        project = self.configured_project()
+        production = self.project_path(project) / "production.json"
+        original = production.read_bytes()
+        draft = self.project_draft(project)
         self.assertEqual(draft["nodes"][0]["input_nodes"][0]["x"], 300)
         draft["nodes"][0]["name"] = "Renamed"
         draft["nodes"][0]["input_nodes"][0]["x"] = 320
-        status, saved = self.request("/api/workspace", draft)
+        status, saved = self.request("/api/workspace", draft, project=project)
         self.assertEqual(status, 200)
         self.assertNotEqual(saved["revision"], draft["revision"])
-        status, exported = self.request("/api/export")
+        status, exported = self.request("/api/export", project=project)
         self.assertEqual(status, 200)
-        path = Path(self.temp.name) / "export.json"
+        path = self.temp_root / "export.json"
         path.write_text(json.dumps(exported["document"]), encoding="utf-8")
-        runner = AutoRunner(path, self.templates)
+        runner = AutoRunner(path, self.project_path(project) / "templates")
         action, _ = runner.engine.evaluate_frame(ConditionSnapshot(matches={"button": MatchResult("button", 0.9, 10, 20)}))
         self.assertEqual((action.inputs[0].x, action.inputs[0].y), (320, 400))
-        self.assertEqual(runner.cfg["safety_blacklist_regions"], self.config["safety_blacklist_regions"])
-        self.assertEqual(self.config_path.read_bytes(), self.original)
-        self.assertTrue(list((self.workspace_path.parent / ".history").glob("production.*.json")))
+        self.assertEqual(runner.cfg["safety_blacklist_regions"], self.production_config()["safety_blacklist_regions"])
+        self.assertEqual(production.read_bytes(), original)
+        self.assertTrue(list((self.project_path(project) / ".history").glob("production.*.json")))
 
     def test_validate_does_not_save_or_publish(self):
-        draft = self.draft()
-        self.assertEqual(self.request("/api/workspace/validate", draft)[0], 200)
-        self.assertFalse(self.workspace_path.exists())
-        self.assertFalse((self.workspace_path.parent / ".history").exists())
-        self.assertEqual(self.config_path.read_bytes(), self.original)
+        project = self.configured_project()
+        draft_file = self.project_path(project) / "draft.json"
+        before = draft_file.read_bytes()
+        draft = self.project_draft(project)
+        self.assertEqual(self.request("/api/workspace/validate", draft, project=project)[0], 200)
+        self.assertEqual(draft_file.read_bytes(), before)
+        self.assertFalse((self.project_path(project) / ".history").exists())
 
     def test_stale_revision_cannot_overwrite_newer_draft_or_config(self):
-        draft = self.draft()
-        self.assertEqual(self.request("/api/workspace", draft)[0], 200)
-        saved = self.workspace_path.read_bytes()
-        self.assertEqual(self.request("/api/workspace", draft)[0], 409)
-        self.assertEqual(self.workspace_path.read_bytes(), saved)
-        current = self.draft()
-        self.config_path.write_text(json.dumps({**self.config, "new_setting": 1}), encoding="utf-8")
-        self.assertEqual(self.request("/api/workspace", current)[0], 409)
-        self.assertEqual(self.request("/api/workspace/validate", current)[0], 409)
-        self.assertEqual(self.workspace_path.read_bytes(), saved)
+        project = self.configured_project()
+        draft_file = self.project_path(project) / "draft.json"
+        draft = self.project_draft(project)
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
+        saved = draft_file.read_bytes()
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 409)
+        self.assertEqual(draft_file.read_bytes(), saved)
+        current = self.project_draft(project)
+        config = self.production_config()
+        config["new_setting"] = 1
+        self.write_production(project, config)
+        self.assertEqual(self.request("/api/workspace", current, project=project)[0], 409)
+        self.assertEqual(self.request("/api/workspace/validate", current, project=project)[0], 409)
+        self.assertEqual(draft_file.read_bytes(), saved)
 
     def test_unknown_node_is_readonly_saveable_but_not_exportable(self):
-        self.config["condition_nodes"]["button"]["type"] = "future_detector"
-        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
-        draft = self.draft()
+        project = self.create_project("Fixture")
+        config = self.production_config()
+        config["condition_nodes"]["button"]["type"] = "future_detector"
+        self.seed_project(project, config)
+        draft = self.project_draft(project)
         self.assertTrue(draft["nodes"][0]["readonly"])
-        self.assertEqual(self.request("/api/workspace", draft)[0], 200)
-        self.assertEqual(self.request("/api/export")[0], 400)
-        current = self.draft()
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
+        self.assertEqual(self.request("/api/export", project=project)[0], 400)
+        current = self.project_draft(project)
         current["nodes"][0]["name"] = "Changed"
-        self.assertEqual(self.request("/api/workspace", current)[0], 400)
+        self.assertEqual(self.request("/api/workspace", current, project=project)[0], 400)
 
     def test_missing_template_blocks_export_and_validation_not_draft_save(self):
-        draft = self.draft()
+        project = self.configured_project()
+        draft_file = self.project_path(project) / "draft.json"
+        before = draft_file.read_bytes()
+        draft = self.project_draft(project)
         draft["nodes"][0]["condition"]["template"] = "missing.png"
-        self.assertEqual(self.request("/api/workspace/validate", draft)[0], 400)
-        self.assertFalse(self.workspace_path.exists())
-        self.assertEqual(self.request("/api/workspace", draft)[0], 200)
-        self.assertEqual(self.request("/api/export")[0], 400)
+        self.assertEqual(self.request("/api/workspace/validate", draft, project=project)[0], 400)
+        self.assertEqual(draft_file.read_bytes(), before)
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
+        self.assertEqual(self.request("/api/export", project=project)[0], 400)
 
     def test_referenced_asset_deletion_rejects_path_alias(self):
+        project = self.configured_project()
         for path in ("button.png", "./button.png"):
             with self.subTest(path=path):
-                self.assertEqual(self.request("/api/assets/delete", {"kind": "template", "path": path})[0], 400)
-        self.assertTrue((self.templates / "button.png").exists())
+                self.assertEqual(
+                    self.request("/api/assets/delete", {"kind": "template", "path": path}, project=project)[0], 400)
+        self.assertTrue((self.project_path(project) / "templates" / "button.png").exists())
 
     def test_production_condition_cannot_be_deleted_even_without_declared_references(self):
-        self.config["automation_nodes"] = []
-        self.config_path.write_text(json.dumps(self.config), encoding="utf-8")
-        draft = self.draft()
+        project = self.create_project("Fixture")
+        config = self.production_config()
+        config["automation_nodes"] = []
+        self.seed_project(project, config)
+        draft = self.project_draft(project)
         draft["nodes"] = []
         for endpoint in ("/api/workspace/validate", "/api/workspace"):
-            status, response = self.request(endpoint, draft)
+            status, response = self.request(endpoint, draft, project=project)
             self.assertEqual(status, 400)
             self.assertIn("Production conditions cannot be deleted", response["error"])
-        self.assertFalse(self.workspace_path.exists())
 
     def test_history_only_asset_reference_prevents_deletion(self):
-        template = self.templates / "historical.png"
+        project = self.configured_project()
+        directory = self.project_path(project)
+        template = directory / "templates" / "historical.png"
         cv2.imwrite(str(template), np.zeros((8, 8, 3), dtype=np.uint8))
-        draft = self.draft()
+        draft = self.project_draft(project)
         draft["nodes"][0]["condition"]["template"] = "historical.png"
-        self.assertEqual(self.request("/api/workspace", draft)[0], 200)
-        current = self.draft()
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
+        current = self.project_draft(project)
         current["nodes"][0]["condition"]["template"] = "button.png"
-        self.assertEqual(self.request("/api/workspace", current)[0], 200)
-        self.assertNotIn("historical.png", self.workspace_path.read_text(encoding="utf-8"))
-        self.assertEqual(self.request("/api/assets/delete", {"kind": "template", "path": "historical.png"})[0], 400)
+        self.assertEqual(self.request("/api/workspace", current, project=project)[0], 200)
+        self.assertNotIn("historical.png", (directory / "draft.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            self.request("/api/assets/delete", {"kind": "template", "path": "historical.png"}, project=project)[0], 400)
         self.assertTrue(template.exists())
 
-    def test_legacy_workspace_migration_backs_up_original_on_first_save_only(self):
+    def test_workspace_migration_backs_up_original_on_first_save_only(self):
+        project = self.create_project("Fixture")
+        draft_file = self.project_path(project) / "draft.json"
         legacy = {"version": 2, "nodes": []}
         original = (json.dumps(legacy, indent=3) + "\r\n").encode()
-        self.workspace_path.write_bytes(original)
-        draft = self.draft()
-        self.assertEqual(self.workspace_path.read_bytes(), original)
-        self.assertEqual(self.request("/api/workspace", draft)[0], 200)
-        self.assertEqual(json.loads(self.workspace_path.read_bytes())["version"], 3)
-        backups = list((self.workspace_path.parent / ".history").glob("draft.json.*.json"))
+        draft_file.write_bytes(original)
+        draft = self.project_draft(project)
+        self.assertEqual(draft_file.read_bytes(), original)
+        self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
+        self.assertEqual(json.loads(draft_file.read_bytes())["version"], 3)
+        backups = list((self.project_path(project) / ".history").glob("draft.json.*.json"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), original)
-        self.assertEqual(self.config_path.read_bytes(), self.original)
 
-    def test_plugin_supplies_legacy_name_and_rule_keys(self):
+    def test_plugin_rule_keys_are_exposed(self):
         from studio.plugin import GamePlugin
 
         class SamplePlugin(GamePlugin):
-            def lab_legacy_name(self):
-                return "Sample · 原有工作区"
-
             def config_rule_keys(self):
                 return ("state_rules",)
 
-        with LabServer(("127.0.0.1", 0), self.corpus, self.templates, self.workspace_path, self.config_path,
-                       projects_root=self.projects_root, plugin=SamplePlugin()) as server:
-            thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
-            thread.start()
-            try:
-                base = f"http://127.0.0.1:{server.server_port}"
-                with urllib.request.urlopen(base + "/api/projects", timeout=5) as response:
-                    projects = json.load(response)["projects"]
-                self.assertEqual(projects[0]["name"], "Sample · 原有工作区")
-            finally:
-                server.shutdown()
-                thread.join(timeout=2)
+        with LabServer(("127.0.0.1", 0), data_root=self.projects_root, plugin=SamplePlugin()) as server:
+            self.assertEqual(server.rule_keys, ("state_rules",))
+
+    def test_cli_rejects_removed_workspace_arguments(self):
+        from studio.lab.server import main
+
+        for flag in ("--corpus", "--templates", "--review-file", "--config", "--projects-dir"):
+            with self.subTest(flag=flag):
+                with self.assertRaises(SystemExit) as error:
+                    main([flag, "x"])
+                self.assertEqual(error.exception.code, 2)
 
 
 if __name__ == "__main__":
