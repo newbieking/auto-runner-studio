@@ -21,6 +21,7 @@ from studio.conditions import ConditionSnapshot  # noqa: E402
 from studio.coordinates import CoordinateTransformer  # noqa: E402
 from studio.engine import DecisionEngine  # noqa: E402
 from studio.models import InputAction, PlannedAction  # noqa: E402
+from studio.platforms import CDPSession, create_session, platform_available  # noqa: E402
 from studio.plugin import ActionContext, GamePlugin, RuleContext, load_plugin  # noqa: E402
 from studio.runtime import AutoRunner  # noqa: E402
 from studio.vision import MatchResult  # noqa: E402
@@ -45,12 +46,15 @@ class FakeClock:
 
 
 class FakeCDP:
+    platform = "cdp"
+
     def __init__(self, frames, url="https://game.invalid/play/"):
         self.frames = list(frames)
         self.url = url
         self.i = 0
         self.events = []
         self.closed = False
+        self.viewport = None
 
     def connect(self):
         return {"title": "fake", "url": self.url}
@@ -60,6 +64,9 @@ class FakeCDP:
 
     def call(self, method, params=None):
         return {}
+
+    def set_viewport(self, width, height):
+        self.viewport = (width, height)
 
     def get_page_url(self):
         return self.url
@@ -242,12 +249,23 @@ class EngineDispatch(unittest.TestCase):
         cfg = {
             "automation_nodes": [{
                 "name": "generic", "condition": "a",
-                "input_nodes": [{"action": "click", "position": "fixed", "x": 7, "y": 8}],
+                "input_nodes": [{"type": "cdp.click", "position": "fixed", "x": 7, "y": 8}],
             }],
         }
         engine = DecisionEngine(cfg, clock=FakeClock())
         self.assertEqual(engine.evaluate_frame(snap("a"))[0].kind, "sequence")
         self.assertEqual(engine.evaluate_frame(snap())[0].state, "UNKNOWN")
+
+
+class PlatformSessions(unittest.TestCase):
+    def test_cdp_is_registered_and_other_platforms_fail_closed(self):
+        session = create_session("cdp", port=9333, url_contains="game")
+        self.assertIsInstance(session, CDPSession)
+        self.assertEqual(session.platform, "cdp")
+        self.assertTrue(platform_available("cdp"))
+        self.assertFalse(platform_available("android"))
+        with self.assertRaisesRegex(ValueError, "Unsupported platform"):
+            create_session("android")
 
 
 class Coordinates(unittest.TestCase):
@@ -288,9 +306,9 @@ class Coordinates(unittest.TestCase):
         cfg = {
             "layout_transform": {"scale": 2.0, "dx": 0, "dy": 0},
             "automation_nodes": [{"input_nodes": [
-                {"action": "click", "position": "fixed", "x": 10, "y": 20},
-                {"action": "click", "position": "fixed", "x": 10, "y": 20, "space": "layout"},
-                {"action": "click", "position": "fixed", "x": 10, "y": 20, "space": "ref"},
+                {"type": "cdp.click", "position": "fixed", "x": 10, "y": 20},
+                {"type": "cdp.click", "position": "fixed", "x": 10, "y": 20, "space": "layout"},
+                {"type": "cdp.click", "position": "fixed", "x": 10, "y": 20, "space": "ref"},
             ]}],
         }
         transformer = CoordinateTransformer(cfg)
@@ -299,6 +317,24 @@ class Coordinates(unittest.TestCase):
         transformer.apply_calibration()
         items = cfg["automation_nodes"][0]["input_nodes"]
         self.assertEqual([(item["x"], item["y"]) for item in items], [(40, 80), (20, 40), (20, 40)])
+
+    def test_match_position_inputs_are_not_transformed(self):
+        cfg = {
+            "layout_transform": {"scale": 2.0, "dx": 0, "dy": 0},
+            "automation_nodes": [{"input_nodes": [
+                {"type": "cdp.click", "position": "match", "x": 10, "y": 20},
+                {"type": "cdp.drag", "position": "match", "end_position": "fixed", "x2": 10, "y2": 20},
+                {"type": "cdp.drag", "position": "fixed", "x": 10, "y": 20, "end_position": "match"},
+            ]}],
+        }
+        transformer = CoordinateTransformer(cfg)
+        with redirect_stdout(io.StringIO()):
+            transformer.apply_layout_transform()
+        transformer.apply_calibration()
+        click, drag_to_fixed, drag_from_fixed = cfg["automation_nodes"][0]["input_nodes"]
+        self.assertEqual((click["x"], click["y"]), (10, 20))
+        self.assertEqual((drag_to_fixed["x2"], drag_to_fixed["y2"]), (40, 80))
+        self.assertEqual((drag_from_fixed["x"], drag_from_fixed["y"]), (40, 80))
 
     def test_plugin_hooks_receive_cfg_and_both_transforms(self):
         seen = []
@@ -390,9 +426,18 @@ class RuntimeActions(unittest.TestCase):
         cdp = cdp if cdp is not None else FakeCDP([frame()] * frames)
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), \
                 patch.object(runner, "evaluate_frame", return_value=(action, {})):
-            code = runner.run_live(0, steps, Path(directory), cdp=cdp)
+            code = runner.run_live(0, steps, Path(directory), session=cdp)
         self.assertTrue(cdp.closed)
         return code, cdp
+
+    def test_session_platform_must_match_the_contract_platform(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = make_runner(directory)
+        cdp = FakeCDP([frame()])
+        cdp.platform = "android"
+        with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(ValueError, "does not match contract platform"):
+                runner.run_live(0, 1, Path(directory), session=cdp)
 
     def test_plugin_action_handler_exit_code_ends_the_run(self):
         class Plugin(GamePlugin):
@@ -432,7 +477,7 @@ class RuntimeActions(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), \
                 patch.object(runner, "evaluate_frame", return_value=(action, {})):
             with self.assertRaisesRegex(ValueError, "Unhandled action kind: mystery"):
-                runner.run_live(0, 1, Path(directory), cdp=cdp)
+                runner.run_live(0, 1, Path(directory), session=cdp)
         self.assertTrue(cdp.closed)
 
     def test_stop_action_returns_zero_and_blacklisted_click_returns_four(self):
@@ -506,7 +551,7 @@ class RuntimeActions(unittest.TestCase):
         actions.append(PlannedAction(kind="stop", state="S", reason="done"))
         with tempfile.TemporaryDirectory() as directory, redirect_stdout(io.StringIO()), \
                 patch.object(runner, "evaluate_frame", side_effect=[(action, {}) for action in actions]):
-            code = runner.run_live(0, 0, Path(directory), cdp=cdp)
+            code = runner.run_live(0, 0, Path(directory), session=cdp)
         self.assertEqual(code, 0)
         self.assertEqual(cdp.i, 80)
 

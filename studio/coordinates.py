@@ -69,9 +69,14 @@ class CoordinateTransformer:
             for item in node.get("input_nodes", []):
                 if item.get("space", default_space) != space:
                     continue
-                for key in ("x", "y", "x2", "y2"):
-                    if key in item:
-                        item[key] = transform.x(item[key]) if key.startswith("x") else transform.y(item[key])
+                if item.get("position", "match") == "fixed":
+                    for key in ("x", "y"):
+                        if key in item:
+                            item[key] = transform.x(item[key]) if key == "x" else transform.y(item[key])
+                if item.get("end_position", "fixed") == "fixed":
+                    for key in ("x2", "y2"):
+                        if key in item:
+                            item[key] = transform.x(item[key]) if key == "x2" else transform.y(item[key])
 
     def apply_layout_transform(self) -> None:
         scale, dx, dy = self._layout

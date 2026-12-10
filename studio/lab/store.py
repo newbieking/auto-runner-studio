@@ -15,11 +15,13 @@ from studio.contract import (
     condition_issue,
     identifier,
     migrate_config,
+    migrate_rule_anchor,
+    migrate_rule_inputs,
     references,
     rule_issue,
     validate_document,
-    validate_input,
 )
+from studio.input_types import validate_input
 from studio.node_types import node_type
 
 
@@ -58,7 +60,7 @@ def editor_nodes(document: dict[str, Any]) -> list[dict[str, Any]]:
 
     def project(names: list[str], rule: dict[str, Any] | None = None) -> dict[str, Any]:
         drafts = []
-        problem = rule_issue(rule) if rule is not None else None
+        problem = rule_issue(rule, document["platform"], conditions) if rule is not None else None
         for name in names:
             condition, issue = _condition_view(name, conditions[name], document)
             problem = problem or issue
@@ -190,8 +192,8 @@ def update_workspace(
             for key in ("name", "enabled", "state"):
                 if original is None or node_id not in rules or node.get(key) != original.get(key):
                     rule[key] = deepcopy(defaults[key])
-            rule["input_nodes"] = [validate_input(item) for item in raw_inputs]
-            problem = rule_issue(rule)
+            rule["input_nodes"] = [validate_input(item, result["platform"]) for item in raw_inputs]
+            problem = rule_issue(rule, result["platform"], result["condition_nodes"])
             if problem:
                 raise ValueError(problem)
             updated_rules.append(rule)
@@ -219,6 +221,8 @@ def migrate_workspace(
 ) -> dict[str, Any]:
     if isinstance(data, dict) and data.get("version") == VERSION:
         return validate_document(data, rule_keys=rule_keys)
+    if isinstance(data, dict) and data.get("version") in (3, 4):
+        return migrate_config(data, rule_keys=rule_keys)
     if isinstance(data, list):
         if any(not isinstance(item, dict) or "condition" not in item for item in data):
             raise ValueError("Legacy review lists require explicit manual migration")
@@ -248,9 +252,11 @@ def migrate_workspace(
             rule = {key: deepcopy(value) for key, value in node.items() if key != "condition"}
             rule["id"] = identifier(node.get("id"))
             rule["condition"] = name
+            migrate_rule_inputs(rule)
+            migrate_rule_anchor(rule)
             document["automation_nodes"].append(rule)
         else:
-            unknown = set(node) - {"id", "name", "enabled", "state", "condition", "input_nodes"}
+            unknown = set(node) - {"id", "name", "enabled", "state", "condition", "input_nodes", "match_anchor"}
             if unknown:
                 raise ValueError(f"Cannot merge legacy node extensions for {name}")
     return validate_document(document, rule_keys=rule_keys)

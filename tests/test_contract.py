@@ -1,4 +1,4 @@
-"""Fast v3 contract tests; synthetic fixtures only, with no server or live input."""
+"""Fast v5 contract tests; synthetic fixtures only, with no server or live input."""
 
 from __future__ import annotations
 
@@ -78,14 +78,25 @@ def template(name="button", **fields):
     return {"type": "template_match", "template": f"{name}.png", **fields}
 
 
-def actions():
+def legacy_actions():
     return [
         {"name": "match click", "action": "click", "position": "match", "enabled": True, "wait_sec": 0.25},
         {"name": "disabled click", "action": "click", "position": "fixed", "x": 5, "y": 6,
          "space": "screen", "enabled": False, "wait_sec": 9.0},
         {"name": "drag", "action": "drag", "position": "fixed", "x": 10, "y": 20,
-         "x2": 30, "y2": 40, "space": "layout", "wait_sec": 0.5},
+         "x2": 30, "y2": 40, "end_position": "fixed", "space": "layout", "wait_sec": 0.5},
         {"name": "pause", "action": "wait", "enabled": True, "wait_sec": 1.75},
+    ]
+
+
+def actions():
+    return [
+        {"name": "match click", "type": "cdp.click", "position": "match", "enabled": True, "wait_sec": 0.25},
+        {"name": "disabled click", "type": "cdp.click", "position": "fixed", "x": 5, "y": 6,
+         "space": "screen", "enabled": False, "wait_sec": 9.0},
+        {"name": "drag", "type": "cdp.drag", "position": "fixed", "x": 10, "y": 20,
+         "x2": 30, "y2": 40, "space": "layout", "wait_sec": 0.5},
+        {"name": "pause", "type": "cdp.wait", "enabled": True, "wait_sec": 1.75},
     ]
 
 
@@ -104,7 +115,7 @@ def production():
         },
         "automation_nodes": [{
             "name": "原始多动作", "enabled": False, "state": "READY", "condition": "button",
-            "input_nodes": actions(),
+            "input_nodes": legacy_actions(),
         }],
     }
 
@@ -122,7 +133,7 @@ def new_editor_node(node_id="new_node", condition_id="new_condition"):
         "id": node_id, "name": "New node", "enabled": True, "state": "NEW",
         "mode": "single",
         "conditions": [{"name": condition_id, **template("new")}],
-        "input_nodes": [{"action": "wait", "wait_sec": 0.2}],
+        "input_nodes": [{"type": "cdp.wait", "wait_sec": 0.2}],
     }
 
 
@@ -132,18 +143,49 @@ class NodeContractTests(unittest.TestCase):
         before = deepcopy(source)
         document = migrate(source)
         self.assertEqual(source, before)
-        self.assertEqual(set(document), {"version", "config", "condition_nodes", "automation_nodes"})
-        self.assertEqual(document["version"], 3)
+        self.assertEqual(set(document), {"version", "platform", "config", "condition_nodes", "automation_nodes"})
+        self.assertEqual(document["version"], 5)
+        self.assertEqual(document["platform"], "cdp")
         self.assertEqual(document["config"], {key: value for key, value in source.items()
                                                if key not in ("condition_nodes", "automation_nodes")})
         self.assertEqual(document["condition_nodes"], source["condition_nodes"])
         raw_rule = deepcopy(document["automation_nodes"][0])
         self.assertTrue(raw_rule.pop("id"))
-        self.assertEqual(raw_rule, source["automation_nodes"][0])
+        expected_rule = deepcopy(source["automation_nodes"][0])
+        expected_rule["input_nodes"] = actions()
+        self.assertEqual(raw_rule, expected_rule)
         self.assertEqual(migrate(source), document)
         self.assertEqual(migrate(document), document)
         self.assertEqual(compile_cfg(source), compile_doc(document))
         self.assertEqual(update(document, editor_nodes(document)), document)
+
+    def test_v3_documents_migrate_to_v5_with_cdp_platform_and_typed_inputs(self):
+        current = migrate(production())
+        legacy = deepcopy(current)
+        legacy["version"] = 3
+        legacy.pop("platform")
+        legacy["automation_nodes"][0]["input_nodes"] = legacy_actions()
+        document = migrate(legacy)
+        self.assertEqual((document["version"], document["platform"]), (5, "cdp"))
+        self.assertEqual(document["automation_nodes"][0]["input_nodes"], actions())
+        self.assertEqual(migrate(document), document)
+
+    def test_documents_require_an_explicit_platform(self):
+        document = migrate(production())
+        document.pop("platform")
+        with self.assertRaisesRegex(ValueError, "platform"):
+            validate(document)
+
+    def test_unregistered_platform_is_readonly_and_unpublishable(self):
+        document = migrate(production())
+        document["platform"] = "android"
+        self.assertEqual(validate(document)["platform"], "android")
+        nodes = editor_nodes(document)
+        self.assertTrue(nodes[0]["readonly"])
+        self.assertEqual(update(document, nodes), document)
+        for publish in (compile_doc, export):
+            with self.assertRaisesRegex(ValueError, "Unsupported platform"):
+                publish(document)
 
     def test_existing_automation_id_survives_migration_and_edit(self):
         source = production()
@@ -197,7 +239,7 @@ class NodeContractTests(unittest.TestCase):
             "condition_type": lambda d: d["condition_nodes"]["button"].update(type="future_detector", opaque={"v": [1, 2]}),
             "condition_field": lambda d: d["condition_nodes"]["button"].update(future_option={"v": [1, 2]}),
             "rule_field": lambda d: d["automation_nodes"][0].update(future_policy={"v": [1, 2]}),
-            "input_action": lambda d: d["automation_nodes"][0]["input_nodes"][0].update(action="future_gesture", payload=[1, 2]),
+            "input_type": lambda d: d["automation_nodes"][0]["input_nodes"][0].update(type="future_gesture", payload=[1, 2]),
             "input_field": lambda d: d["automation_nodes"][0]["input_nodes"][0].update(future_duration=123),
         }
         for kind, change in variants.items():
@@ -350,7 +392,7 @@ class NodeContractTests(unittest.TestCase):
             original = (json.dumps(draft, ensure_ascii=False, indent=3) + "\r\n").encode("utf-8")
             path.write_bytes(original)
             document = load(path, source)
-            self.assertEqual(document["version"], 3)
+            self.assertEqual(document["version"], 5)
             self.assertEqual(document["automation_nodes"], migrate(source)["automation_nodes"])
             self.assertEqual(document["config"], migrate(source)["config"])
             self.assertEqual(document["condition_nodes"]["button"]["threshold"], 0.91)
@@ -363,7 +405,7 @@ class NodeContractTests(unittest.TestCase):
     def test_v2_actions_migrate_when_production_has_no_automation(self):
         source = production()
         source["automation_nodes"] = []
-        node = legacy_node(input_nodes=actions())
+        node = legacy_node(input_nodes=legacy_actions())
         draft = {"version": 2, "nodes": [node]}
         before = deepcopy(draft)
         document = migrate_draft(draft, source)
@@ -401,7 +443,7 @@ class NodeContractTests(unittest.TestCase):
                 self.assertEqual(source, before)
 
     def test_unknown_versions_are_rejected_without_changing_disk(self):
-        for version in (0, 1, 4, 999, "3", None):
+        for version in (0, 1, 6, 999, "3", None):
             with self.subTest(version=version), tempfile.TemporaryDirectory() as directory:
                 document = migrate(production())
                 document["version"] = version
@@ -467,7 +509,7 @@ class NodeContractTests(unittest.TestCase):
             self.assertEqual(path.read_bytes(), original)
             self.assertEqual(set(path.parent.iterdir()), {path})
 
-    def test_export_returns_validated_v3_not_flat_runtime_and_is_independent(self):
+    def test_export_returns_validated_v5_not_flat_runtime_and_is_independent(self):
         document = migrate(production())
         document["condition_nodes"]["button"].update(
             label="编辑名称", editor_id="editor_button",
@@ -476,9 +518,10 @@ class NodeContractTests(unittest.TestCase):
         before = deepcopy(document)
         exported = export(document)
         self.assertEqual(exported, document)
-        self.assertEqual(exported["version"], 3)
+        self.assertEqual(exported["version"], 5)
         runtime = compile_doc(exported)
         self.assertNotIn("version", runtime)
+        self.assertEqual(runtime["platform"], "cdp")
         for key in ("label", "editor_id", "test_screenshots"):
             self.assertNotIn(key, runtime["condition_nodes"]["button"])
             self.assertIn(key, exported["condition_nodes"]["button"])
@@ -496,7 +539,7 @@ class NodeContractTests(unittest.TestCase):
             {"screenshot": "uploads/fixture.png", "expected_match": True},
         ]
         document["automation_nodes"][0]["input_nodes"].append({
-            "action": "click", "position": "fixed", "x": 10, "y": 20, "space": "ref",
+            "type": "cdp.click", "position": "fixed", "x": 10, "y": 20, "space": "ref",
         })
         before = deepcopy(document)
         baseline = compile_doc(document)
@@ -531,11 +574,11 @@ class NodeContractTests(unittest.TestCase):
         nodes[0].update(name="Edited sequence", state="EDITED", enabled=True)
         nodes[0]["conditions"][0]["threshold"] = 0.93
         nodes[0]["input_nodes"] = [
-            {"action": "click", "position": "match", "enabled": True, "wait_sec": 0.12},
-            {"action": "wait", "enabled": False, "wait_sec": 99.0},
-            {"action": "drag", "position": "fixed", "x": 17, "y": 29, "x2": 43, "y2": 61,
+            {"type": "cdp.click", "position": "match", "enabled": True, "wait_sec": 0.12},
+            {"type": "cdp.wait", "enabled": False, "wait_sec": 99.0},
+            {"type": "cdp.drag", "position": "fixed", "x": 17, "y": 29, "x2": 43, "y2": 61,
              "space": "screen", "wait_sec": 0.34},
-            {"action": "wait", "wait_sec": 0.56},
+            {"type": "cdp.wait", "wait_sec": 0.56},
         ]
         updated = update(document, nodes)
         compiled = compile_doc(updated)
@@ -588,6 +631,138 @@ class NodeContractTests(unittest.TestCase):
             "banner": MatchResult("banner", 0.93, 10, 10),
         })
         self.assertIsNone(resolver.resolve(partial))
+
+    def test_match_anchor_migrates_and_falls_back_in_when_any(self):
+        source = production()
+        source["condition_nodes"].update({"banner": template("banner"), "footer": template("footer")})
+        rule = source["automation_nodes"][0]
+        rule.pop("condition")
+        rule["enabled"] = True
+        rule["when_all"] = ["button", "banner", "footer"]
+        rule["match_anchor"] = "banner"
+        document = migrate(source)
+        resolver = AutomationResolver(compile_doc(document))
+        snapshot = ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 321, 234),
+            "banner": MatchResult("banner", 0.93, 10, 10),
+            "footer": MatchResult("footer", 0.91, 500, 500),
+        })
+        planned = resolver.resolve(snapshot)
+        self.assertEqual((planned.inputs[0].x, planned.inputs[0].y), (10, 10))
+
+        any_source = deepcopy(source)
+        any_rule = any_source["automation_nodes"][0]
+        any_rule.pop("when_all")
+        any_rule["when_any"] = ["banner", "button"]
+        any_document = migrate(any_source)
+        any_resolver = AutomationResolver(compile_doc(any_document))
+        fallback = any_resolver.resolve(ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 321, 234),
+        }))
+        self.assertEqual((fallback.inputs[0].x, fallback.inputs[0].y), (321, 234))
+
+    def test_input_source_anchor_offsets_and_all_matches(self):
+        document = migrate(production())
+        document["condition_nodes"].update({"banner": template("banner"), "footer": template("footer")})
+        rule = document["automation_nodes"][0]
+        rule.pop("condition")
+        rule["enabled"] = True
+        rule["when_all"] = ["button", "banner", "footer"]
+        rule["input_nodes"] = [{
+            "type": "cdp.click", "position": "match", "source": "banner",
+            "anchor": "bottom_right", "offset_x": 2, "offset_y": -1, "wait_sec": 0.1,
+        }]
+        snapshot = ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 50, 60, left=40, top=50, width=21, height=21),
+            "banner": MatchResult("banner", 0.93, 13, 22, left=10, top=20, width=8, height=6),
+            "footer": MatchResult("footer", 0.91, 500, 500, left=490, top=490, width=21, height=21),
+        })
+        planned = AutomationResolver(compile_doc(document)).resolve(snapshot)
+        self.assertEqual((planned.inputs[0].x, planned.inputs[0].y), (19, 24))
+
+        rule["input_nodes"][0].update({"source": "*", "anchor": "top_left"})
+        rule["input_nodes"][0].pop("offset_x")
+        rule["input_nodes"][0].pop("offset_y")
+        planned = AutomationResolver(compile_doc(document)).resolve(snapshot)
+        self.assertEqual(
+            [(item.x, item.y) for item in planned.inputs],
+            [(40, 50), (10, 20), (490, 490)],
+        )
+
+    def test_drag_endpoints_can_come_from_different_matches(self):
+        document = migrate(production())
+        document["condition_nodes"]["banner"] = template("banner")
+        rule = document["automation_nodes"][0]
+        rule.pop("condition")
+        rule["enabled"] = True
+        rule["when_all"] = ["button", "banner"]
+        rule["input_nodes"] = [{
+            "type": "cdp.drag", "position": "match", "source": "button", "anchor": "center",
+            "end_position": "match", "end_source": "banner", "end_anchor": "top_right",
+            "wait_sec": 0.2,
+        }]
+        snapshot = ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 50, 60, left=40, top=50, width=21, height=21),
+            "banner": MatchResult("banner", 0.93, 115, 205, left=100, top=200, width=30, height=10),
+        })
+        planned = AutomationResolver(compile_doc(document)).resolve(snapshot)
+        self.assertEqual(
+            (planned.inputs[0].x, planned.inputs[0].y, planned.inputs[0].x2, planned.inputs[0].y2),
+            (50, 60, 129, 200),
+        )
+
+    def test_input_source_validation(self):
+        document = migrate(production())
+        document["condition_nodes"]["banner"] = template("banner")
+        document["condition_nodes"]["flag"] = {"type": "white_badge", "roi": [1, 2, 3, 4]}
+        rule = document["automation_nodes"][0]
+        rule.pop("condition")
+        rule["when_all"] = ["button", "flag", "banner"]
+        rule["input_nodes"] = [{"type": "cdp.click", "position": "match", "source": "flag"}]
+        with self.assertRaisesRegex(ValueError, "provide a match position"):
+            compile_doc(document)
+        rule["input_nodes"][0]["source"] = "missing"
+        with self.assertRaisesRegex(ValueError, "must reference one of the node's conditions"):
+            validate(document)
+        rule["input_nodes"][0] = {
+            "type": "cdp.drag", "position": "match", "source": "*",
+            "end_position": "fixed", "x2": 0, "y2": 0,
+        }
+        with self.assertRaisesRegex(ValueError, "only supported for click inputs"):
+            validate(document)
+        rule["input_nodes"][0] = {
+            "type": "cdp.drag", "position": "fixed", "x": 0, "y": 0,
+            "end_position": "match", "end_source": "*",
+        }
+        with self.assertRaisesRegex(ValueError, "only supported for click inputs"):
+            validate(document)
+
+    def test_v4_match_anchor_migrates_to_input_source(self):
+        document = migrate(production())
+        document["condition_nodes"]["banner"] = template("banner")
+        document["version"] = 4
+        rule = document["automation_nodes"][0]
+        rule.pop("condition")
+        rule["when_all"] = ["button", "banner"]
+        rule["match_anchor"] = "banner"
+        rule["input_nodes"] = [{"type": "cdp.click", "position": "match"}]
+        migrated = migrate(document)
+        self.assertEqual(migrated["version"], 5)
+        self.assertNotIn("match_anchor", migrated["automation_nodes"][0])
+        self.assertEqual(migrated["automation_nodes"][0]["input_nodes"][0]["source"], "banner")
+
+    def test_v4_match_anchor_is_preserved_on_unknown_inputs_as_source(self):
+        document = migrate(production())
+        document["version"] = 4
+        document["condition_nodes"]["banner"] = template("banner")
+        rule = document["automation_nodes"][0]
+        rule.pop("condition")
+        rule["when_all"] = ["button", "banner"]
+        rule["match_anchor"] = "banner"
+        rule["input_nodes"] = [{"type": "future_gesture", "position": "match", "payload": [1, 2]}]
+        migrated = migrate(document)
+        self.assertEqual(migrated["automation_nodes"][0]["input_nodes"][0]["source"], "banner")
+        self.assertEqual(validate(migrated), migrated)
 
     def test_compound_editing_adds_conditions_and_rejects_inconsistent_single_mode(self):
         document = migrate({"condition_nodes": {"button": template()}})

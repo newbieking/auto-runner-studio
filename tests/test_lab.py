@@ -55,7 +55,7 @@ def sample_node():
             }
         ],
         "input_nodes": [
-            {"name": "返回", "action": "click", "position": "fixed", "x": 125, "y": 139, "space": "ref", "wait_sec": 2.0}
+            {"name": "返回", "type": "cdp.click", "position": "fixed", "x": 125, "y": 139, "space": "ref", "wait_sec": 2.0}
         ],
     }
 
@@ -107,7 +107,7 @@ class WebLabTests(unittest.TestCase):
         payload = export_config(update_workspace(migrate_config({}), [sample_node()]))
         self.assertIn("offers_header", payload["condition_nodes"])
         self.assertEqual(payload["automation_nodes"][0]["condition"], "offers_header")
-        self.assertEqual(payload["automation_nodes"][0]["input_nodes"][0]["action"], "click")
+        self.assertEqual(payload["automation_nodes"][0]["input_nodes"][0]["type"], "cdp.click")
 
     def test_workspace_rejects_duplicate_condition_names(self):
         duplicate = sample_node()
@@ -161,10 +161,11 @@ class WorkspaceApiTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def request(self, path, data=None, *, project=None):
+    def request(self, path, data=None, *, project=None, base=None):
         if project is not None and path != "/api/projects":
             path += ("&" if "?" in path else "?") + urllib.parse.urlencode({"project": project})
-        request = urllib.request.Request(self.url + path, data=None if data is None else json.dumps(data).encode(),
+        request = urllib.request.Request((base or self.url) + path,
+                                         data=None if data is None else json.dumps(data).encode(),
                                          headers={"Content-Type": "application/json"})
         try:
             with urllib.request.urlopen(request, timeout=5) as response:
@@ -223,7 +224,7 @@ class WorkspaceApiTests(unittest.TestCase):
         status, listing = self.request("/api/projects")
         self.assertEqual(status, 200)
         self.assertEqual(listing["projects"], [])
-        for endpoint in ("/api/bootstrap", "/api/export", "/templates/button.png"):
+        for endpoint in ("/api/bootstrap", "/api/export", "/api/run-command", "/templates/button.png"):
             self.assertIn(self.request(endpoint)[0], (400, 404))
         for endpoint in ("/api/workspace", "/api/workspace/validate", "/api/assets/delete", "/api/match", "/api/conditions/test"):
             self.assertIn(self.request(endpoint, {})[0], (400, 404))
@@ -239,6 +240,7 @@ class WorkspaceApiTests(unittest.TestCase):
         status, data = self.request("/api/bootstrap", project=project)
         self.assertEqual(status, 200)
         self.assertEqual((data["nodes"], data["templates"], data["corpus"]), ([], [], []))
+        self.assertEqual(data["platform"], "cdp")
         exported = self.request("/api/export", project=project)[1]["document"]
         self.assertEqual(exported, migrate_config({}))
         self.assertTrue((self.project_path(project) / "draft.json").is_file())
@@ -304,6 +306,28 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(self.project_draft(project)["nodes"], [])
         self.assertEqual(len(self.request("/api/projects")[1]["projects"]), 1)
 
+    def test_ui_modules_are_served_without_legacy_entrypoint(self):
+        with urllib.request.urlopen(self.url + "/js/app.js", timeout=5) as response:
+            self.assertEqual(response.status, 200)
+            body = response.read().decode("utf-8")
+        self.assertIn('from "./events.js"', body)
+        with self.assertRaises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(self.url + "/app.js", timeout=5)
+        self.assertEqual(error.exception.code, 404)
+
+    def test_ui_exposes_one_click_debug_command(self):
+        with urllib.request.urlopen(self.url + "/", timeout=5) as response:
+            html = response.read().decode("utf-8")
+        self.assertIn('id="debugCommand"', html)
+        self.assertIn('id="debugDialog"', html)
+        bodies = {}
+        for module in ("workspace.js", "events.js"):
+            with urllib.request.urlopen(self.url + f"/js/{module}", timeout=5) as response:
+                self.assertEqual(response.status, 200)
+                bodies[module] = response.read().decode("utf-8")
+        self.assertIn("export async function debugCommand", bodies["workspace.js"])
+        self.assertIn('$("#debugCommand")', bodies["events.js"])
+
     def test_node_types_describe_editable_and_runtime_only_types(self):
         status, data = self.request("/api/node-types")
         self.assertEqual(status, 200)
@@ -314,6 +338,27 @@ class WorkspaceApiTests(unittest.TestCase):
         fields = {field["key"]: field for field in types["white_badge"]["fields"]}
         self.assertEqual(fields["roi"]["kind"], "roi")
         self.assertEqual(fields["min_ratio"]["kind"], "number")
+
+    def test_input_types_are_registered_per_platform(self):
+        status, data = self.request("/api/input-types")
+        self.assertEqual(status, 200)
+        self.assertEqual([item["id"] for item in data["platforms"]], ["cdp"])
+        types = {item["id"]: item for item in data["types"]}
+        self.assertEqual(types["cdp.click"]["platform"], "cdp")
+        self.assertEqual(types["cdp.click"]["action"], "click")
+        self.assertEqual(types["cdp.drag"]["action"], "drag")
+        self.assertEqual(types["cdp.wait"]["action"], "wait")
+        fields = {field["key"]: field for field in types["cdp.click"]["fields"]}
+        self.assertEqual(fields["position"]["options"][0]["value"], "match")
+        self.assertEqual(fields["position"]["options"][1]["value"], "fixed")
+        self.assertEqual(fields["source"]["kind"], "match_source")
+        self.assertEqual(fields["anchor"]["options"][0]["value"], "center")
+        self.assertEqual(fields["offset_x"]["kind"], "integer")
+        self.assertEqual(fields["x"]["visible_when"], ["position", "fixed"])
+        drag_fields = {field["key"]: field for field in types["cdp.drag"]["fields"]}
+        self.assertEqual(drag_fields["end_position"]["default"], "fixed")
+        self.assertEqual(drag_fields["end_source"]["kind"], "match_source")
+        self.assertEqual(drag_fields["x2"]["visible_when"], ["end_position", "fixed"])
 
     def test_white_badge_nodes_are_editable_testable_and_exportable(self):
         project = self.create_project("Badge")
@@ -417,6 +462,61 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(status, 400)
         self.assertIn("Single mode", error["error"])
 
+    def test_compound_node_persists_input_source(self):
+        project = self.configured_project()
+        draft = self.project_draft(project)
+        node = draft["nodes"][0]
+        node["mode"] = "all"
+        node["conditions"].append({
+            "name": "second_banner",
+            "type": "template_match",
+            "template": "button.png",
+            "threshold": 0.8,
+            "scales": [1.0],
+            "space": "screen",
+            "test_screenshots": [],
+        })
+        node["input_nodes"][0]["position"] = "match"
+        node["input_nodes"][0]["source"] = "second_banner"
+        node["input_nodes"][0].pop("x", None)
+        node["input_nodes"][0].pop("y", None)
+        status, saved = self.request("/api/workspace", draft, project=project)
+        self.assertEqual(status, 200, saved)
+        projected = next(item for item in saved["nodes"] if item["id"] == node["id"])
+        self.assertEqual(projected["input_nodes"][0]["source"], "second_banner")
+        exported = self.request("/api/export", project=project)[1]["document"]
+        self.assertEqual(exported["automation_nodes"][0]["input_nodes"][0]["source"], "second_banner")
+        self.assertNotIn("match_anchor", exported["automation_nodes"][0])
+
+        invalid = self.project_draft(project)
+        invalid["nodes"][0]["input_nodes"][0]["source"] = "missing"
+        status, error = self.request("/api/workspace", invalid, project=project)
+        self.assertEqual(status, 400)
+        self.assertIn("Input source", error["error"])
+
+    def test_compound_all_match_source_is_saved_and_exported(self):
+        project = self.configured_project()
+        draft = self.project_draft(project)
+        node = draft["nodes"][0]
+        node["mode"] = "all"
+        node["conditions"].append({
+            "name": "second_banner",
+            "type": "template_match",
+            "template": "button.png",
+            "threshold": 0.8,
+            "scales": [1.0],
+            "space": "screen",
+            "test_screenshots": [],
+        })
+        node["input_nodes"][0]["position"] = "match"
+        node["input_nodes"][0]["source"] = "*"
+        node["input_nodes"][0].pop("x", None)
+        node["input_nodes"][0].pop("y", None)
+        status, saved = self.request("/api/workspace", draft, project=project)
+        self.assertEqual(status, 200, saved)
+        exported = self.request("/api/export", project=project)[1]["document"]
+        self.assertEqual(exported["automation_nodes"][0]["input_nodes"][0]["source"], "*")
+
     def test_match_rejects_unknown_condition_types(self):
         project = self.configured_project()
         status, data = self.request("/api/match", {"screenshot": "missing.png", "type": "future_detector"}, project=project)
@@ -519,6 +619,36 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(draft_file.read_bytes(), before)
         self.assertFalse((self.project_path(project) / ".history").exists())
 
+    def test_run_command_uses_saved_draft_and_project_templates(self):
+        project = self.configured_project()
+        status, data = self.request("/api/run-command", project=project)
+        self.assertEqual(status, 200, data)
+        command = data["command"]
+        self.assertIn(f"cd '{ROOT}' ;", command)
+        self.assertIn(f"--config '{self.project_path(project) / 'draft.json'}'", command)
+        self.assertIn(f"--templates '{self.project_path(project) / 'templates'}'", command)
+        self.assertIn("--live --port 9222", command)
+        self.assertIn("--url-contains 'REPLACE_WITH_UNIQUE_URL_PART'", command)
+        self.assertIn("--max-steps 20", command)
+        self.assertNotIn("--plugin", command)
+        self.assertTrue(data["placeholder"])
+
+    def test_run_command_includes_plugin_spec_and_default_url_filter(self):
+        from studio.plugin import GamePlugin
+
+        class UrlPlugin(GamePlugin):
+            def default_url_contains(self):
+                return "example.com/play"
+
+        project = self.create_project("Plugin")
+        self.server.plugin = UrlPlugin()
+        self.server.plugin_spec = r"C:\game\plugin.py"
+        status, data = self.request("/api/run-command", project=project)
+        self.assertEqual(status, 200, data)
+        self.assertIn(r"--plugin 'C:\game\plugin.py'", data["command"])
+        self.assertIn("--url-contains 'example.com/play'", data["command"])
+        self.assertFalse(data["placeholder"])
+
     def test_stale_revision_cannot_overwrite_newer_draft_or_config(self):
         project = self.configured_project()
         draft_file = self.project_path(project) / "draft.json"
@@ -558,6 +688,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(draft_file.read_bytes(), before)
         self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
         self.assertEqual(self.request("/api/export", project=project)[0], 400)
+        self.assertEqual(self.request("/api/run-command", project=project)[0], 400)
 
     def test_referenced_asset_deletion_rejects_path_alias(self):
         project = self.configured_project()
@@ -604,7 +735,7 @@ class WorkspaceApiTests(unittest.TestCase):
         draft = self.project_draft(project)
         self.assertEqual(draft_file.read_bytes(), original)
         self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
-        self.assertEqual(json.loads(draft_file.read_bytes())["version"], 3)
+        self.assertEqual(json.loads(draft_file.read_bytes())["version"], 5)
         backups = list((self.project_path(project) / ".history").glob("draft.json.*.json"))
         self.assertEqual(len(backups), 1)
         self.assertEqual(backups[0].read_bytes(), original)

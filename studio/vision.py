@@ -16,6 +16,36 @@ class MatchResult:
     score: float
     x: int
     y: int
+    left: int | None = None
+    top: int | None = None
+    width: int = 0
+    height: int = 0
+
+
+def match_anchor_point(
+    match: MatchResult, anchor: str = "center", dx: int = 0, dy: int = 0
+) -> tuple[int, int]:
+    """Return a clickable point inside the matched box, falling back to its center."""
+    if match.left is None or match.top is None or match.width <= 0 or match.height <= 0:
+        return match.x + int(dx), match.y + int(dy)
+    left, top = match.left, match.top
+    right = left + match.width - 1
+    bottom = top + match.height - 1
+    center_x = left + match.width // 2
+    center_y = top + match.height // 2
+    points = {
+        "center": (center_x, center_y),
+        "top_left": (left, top),
+        "top": (center_x, top),
+        "top_right": (right, top),
+        "left": (left, center_y),
+        "right": (right, center_y),
+        "bottom_left": (left, bottom),
+        "bottom": (center_x, bottom),
+        "bottom_right": (right, bottom),
+    }
+    x, y = points.get(anchor, (center_x, center_y))
+    return x + int(dx), y + int(dy)
 
 
 @dataclass(frozen=True)
@@ -164,6 +194,10 @@ class ScreenVision:
             score=hit.score,
             x=hit.x + hit.width // 2,
             y=hit.y + hit.height // 2,
+            left=hit.x,
+            top=hit.y,
+            width=hit.width,
+            height=hit.height,
         )
 
     def detect_all(
@@ -184,5 +218,14 @@ class ScreenVision:
                 grayscale=bool(cfg.get("grayscale", False)),
             )
             if res is not None:
-                hits[name] = MatchResult(name=name, score=res.score, x=res.x, y=res.y)
+                hits[name] = MatchResult(
+                    name=name,
+                    score=res.score,
+                    x=res.x,
+                    y=res.y,
+                    left=res.left,
+                    top=res.top,
+                    width=res.width,
+                    height=res.height,
+                )
         return hits

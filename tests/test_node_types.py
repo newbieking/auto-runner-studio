@@ -49,7 +49,8 @@ class NodeTypeRegistryTests(unittest.TestCase):
 
     def test_unknown_types_are_preserved_and_block_publishing(self):
         document = {
-            "version": 3,
+            "version": 5,
+            "platform": "cdp",
             "config": {},
             "condition_nodes": {"future": {"type": "future_detector", "opaque": [1, 2]}},
             "automation_nodes": [],

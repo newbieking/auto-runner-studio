@@ -10,13 +10,13 @@ from typing import Any
 import cv2
 import numpy as np
 
-from studio.cdp import CDPClient
 from studio.clock import Clock, RealClock
 from studio.conditions import ConditionEvaluator
 from studio.contract import compile_document, migrate_config
 from studio.coordinates import CoordinateTransformer
 from studio.engine import DecisionEngine
-from studio.models import MacroSafetyError, PlannedAction
+from studio.models import PlannedAction
+from studio.platforms import PlatformSession, create_session
 from studio.plugin import ActionContext, GamePlugin
 from studio.safety import ClickSafety
 from studio.vision import MatchResult, ScreenVision
@@ -61,14 +61,7 @@ class AutoRunner:
     def _match_live(self, img: np.ndarray, detector: str) -> MatchResult | None:
         return self.conditions.match(img, detector)
 
-    def _safe_click(self, cdp: Any, x: int, y: int, state: str) -> None:
-        x, y = int(x), int(y)
-        blocked = self.safety.blacklist_reason(x, y, state)
-        if blocked:
-            raise MacroSafetyError(f"click ({x},{y}) inside blacklist '{blocked}' (state={state})")
-        cdp.click(x, y)
-
-    def _execute_sequence(self, cdp: Any, action: PlannedAction) -> bool:
+    def _execute_sequence(self, session: PlatformSession, action: PlannedAction) -> bool:
         for item in action.inputs:
             if item.kind == "click":
                 if item.x is None or item.y is None:
@@ -80,9 +73,9 @@ class AutoRunner:
                     return False
         for item in action.inputs:
             if item.kind == "click":
-                cdp.click(int(item.x), int(item.y))
+                session.click(int(item.x), int(item.y))
             elif item.kind == "drag":
-                cdp.drag(int(item.x), int(item.y), int(item.x2), int(item.y2))
+                session.drag(int(item.x), int(item.y), int(item.x2), int(item.y2))
             self.clock.sleep(float(item.wait_sec))
         return True
 
@@ -116,28 +109,28 @@ class AutoRunner:
         max_steps: int,
         debug_dir: Path,
         shot_dir: Path | None = None,
-        cdp: Any | None = None,
+        session: PlatformSession | None = None,
         *,
         url_contains: str | None = None,
     ) -> int:
-        if cdp is None:
+        if session is None:
             default_filter = self.plugin.default_url_contains() if self.plugin is not None else None
-            cdp = CDPClient(port=port, url_contains=url_contains or default_filter)
-        target = cdp.connect()
-        print(f"Connected to CDP page: {target.get('title')} ({target.get('url')})")
+            session = create_session(
+                self.document["platform"],
+                port=port,
+                url_contains=url_contains or default_filter,
+            )
+        if session.platform != self.document["platform"]:
+            raise ValueError(
+                f"Session platform {session.platform} does not match contract platform {self.document['platform']}"
+            )
+        target = session.connect()
+        print(f"Connected to {session.platform} page: {target.get('title')} ({target.get('url')})")
 
         expected = self.cfg.get("expected_viewport", {})
         expected_width = expected.get("width", 1264)
         expected_height = expected.get("height", 765)
-        cdp.call(
-            "Emulation.setDeviceMetricsOverride",
-            {
-                "width": expected_width,
-                "height": expected_height,
-                "deviceScaleFactor": 1,
-                "mobile": False,
-            },
-        )
+        session.set_viewport(expected_width, expected_height)
         if not self._calibrated:
             self._apply_layout_transform()
             self._apply_calibration()
@@ -148,12 +141,12 @@ class AutoRunner:
         steps = count(1) if max_steps == 0 else range(1, max_steps + 1)
         try:
             for step in steps:
-                url = cdp.get_page_url().lower()
+                url = session.get_page_url().lower()
                 if any(marker in url for marker in stop_markers):
-                    print(f"[STOP] Auth/CAPTCHA page detected ({url}). Complete manually in Chrome.")
+                    print(f"[STOP] Auth/CAPTCHA page detected ({url}). Complete it manually in the target application.")
                     return 2
 
-                img = cdp.capture_screenshot()
+                img = session.capture_screenshot()
                 height, width = img.shape[:2]
                 if step == 1 and (width != expected_width or height != expected_height):
                     print(
@@ -232,7 +225,7 @@ class AutoRunner:
                     return 0
 
                 if action.kind == "sequence":
-                    if not self._execute_sequence(cdp, action):
+                    if not self._execute_sequence(session, action):
                         print("[STOP] Refused automated input sequence after safety validation")
                         return 4
                     continue
@@ -241,7 +234,7 @@ class AutoRunner:
                 if handler is not None:
                     code = handler(
                         ActionContext(
-                            cdp=cdp,
+                            session=session,
                             action=action,
                             cfg=self.cfg,
                             vision=self.vision,
@@ -265,13 +258,13 @@ class AutoRunner:
                             f"'{blocked}' at ({action.x}, {action.y})"
                         )
                         return 4
-                    cdp.click(action.x, action.y)
+                    session.click(action.x, action.y)
                 elif action.kind != "wait":
                     raise ValueError(f"Unhandled action kind: {action.kind}")
 
                 self.clock.sleep(action.wait_sec)
         finally:
-            cdp.close()
+            session.close()
 
         print(f"[DONE] Reached max_steps={max_steps}")
         return 0

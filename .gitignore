@@ -6,3 +6,4 @@ dist/
 *.egg-info/
 captures/
 data/
+.chrome-auto-runner/

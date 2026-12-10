@@ -18,6 +18,7 @@
         <button id="openAssets" class="secondary-button" type="button">图片资源</button>
         <button id="saveWorkspace" class="secondary-button" type="button">保存工作区</button>
         <button id="validateWorkspace" class="secondary-button" type="button">校验配置</button>
+        <button id="debugCommand" class="secondary-button" type="button" title="保存当前工作区并生成、复制实机运行命令">一键调试</button>
         <button id="exportConfig" class="primary-button" type="button">导出已保存配置</button>
       </div>
     </header>
@@ -43,6 +44,10 @@
     </main>
 
     <main id="workspace" class="workspace" hidden>
+      <div id="errorBanner" class="error-banner" role="alert" hidden>
+        <span id="errorText"></span>
+        <button id="dismissError" class="text-button" type="button">关闭</button>
+      </div>
       <aside class="panel node-panel" aria-label="匹配节点列表">
         <div class="panel-heading">
           <div><h2>匹配节点</h2><p id="nodeCount" class="muted">加载中…</p></div>
@@ -57,8 +62,9 @@
         </label>
         <div id="nodeList" class="node-list"></div>
         <div class="architecture-note">
-          <strong>决策与执行分离</strong>
-          <p>条件层负责 OpenCV 识别；节点声明输入序列；执行层只负责安全地发送输入。</p>
+          <strong>决策顺序</strong>
+          <p>过渡帧 → 全局中断 → 状态规则 → 自动化节点（列表自上而下优先）→ UNKNOWN。</p>
+          <p>条件层负责识别；节点声明输入序列；执行层只负责安全地发送输入。</p>
         </div>
       </aside>
 
@@ -96,13 +102,30 @@
 
     <dialog id="exportDialog" class="export-dialog" aria-labelledby="exportTitle">
       <div class="asset-dialog-head">
-        <div><h2 id="exportTitle">导出配置 · v3</h2><p class="muted">完整契约可直接通过 runner.py --config 加载，无需手动合并；导出不会修改生产配置或发送输入。</p></div>
+        <div><h2 id="exportTitle">导出配置 · v5</h2><p class="muted">完整契约可直接通过 auto-runner --config 加载，无需手动合并；导出不会修改生产配置或发送输入。</p></div>
         <div class="header-actions"><button id="downloadExport" class="primary-button" type="button">下载 JSON</button><button id="closeExport" class="secondary-button" type="button">关闭</button></div>
       </div>
       <pre id="exportPreview" class="export-preview"></pre>
     </dialog>
 
+    <dialog id="debugDialog" class="export-dialog" aria-labelledby="debugTitle">
+      <div class="asset-dialog-head">
+        <div>
+          <h2 id="debugTitle">auto-runner 调试命令</h2>
+          <p id="debugStatus" class="muted" aria-live="polite">正在生成 PowerShell 命令…</p>
+        </div>
+        <div class="header-actions">
+          <button id="copyDebugCommand" class="primary-button" type="button">重新复制</button>
+          <button id="closeDebug" class="secondary-button" type="button">关闭</button>
+        </div>
+      </div>
+      <pre id="debugCommandPreview" class="export-preview debug-preview"></pre>
+    </dialog>
+
+    <input id="templateUploadInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+    <input id="screenshotUploadInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+
     <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-    <script src="/app.js"></script>
+    <script type="module" src="/js/app.js"></script>
   </body>
 </html>

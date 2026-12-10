@@ -25,16 +25,47 @@ from studio.lab.store import (
     save_workspace,
     update_workspace,
 )
+from studio.input_types import descriptors as input_descriptors
 from studio.node_types import EvalContext, Evaluation, FileTemplateSource, descriptors, node_type
+from studio.platforms import platform_descriptors
 from studio.plugin import GamePlugin, load_plugin
 from studio.schema import integer
 from studio.vision import match_template_array
 
 BASE_DIR = Path(__file__).resolve().parent
+REPO_ROOT = BASE_DIR.parents[1]
 UI_DIR = BASE_DIR / "ui"
-DEFAULT_DATA_DIR = BASE_DIR.parents[1] / "data" / "lab"
+DEFAULT_DATA_DIR = REPO_ROOT / "data" / "lab"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 MAX_UPLOAD_BYTES = 12_000_000
+URL_FILTER_PLACEHOLDER = "REPLACE_WITH_UNIQUE_URL_PART"
+
+
+def _powershell_quote(value: str) -> str:
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def autorunner_command(
+    project: LabProject,
+    *,
+    plugin_spec: str | None = None,
+    url_contains: str | None = None,
+) -> str:
+    parts = [
+        "cd", _powershell_quote(str(REPO_ROOT)), ";",
+        "uv run auto-runner",
+        "--config", _powershell_quote(str(project.review_path)),
+        "--templates", _powershell_quote(str(project.template_root)),
+    ]
+    if plugin_spec:
+        parts.extend(["--plugin", _powershell_quote(plugin_spec)])
+    parts.extend([
+        "--live",
+        "--port", "9222",
+        "--url-contains", _powershell_quote(url_contains or URL_FILTER_PLACEHOLDER),
+        "--max-steps", "20",
+    ])
+    return " ".join(parts)
 
 
 def list_images(root: Path) -> list[dict[str, str]]:
@@ -166,9 +197,11 @@ class LabServer(ThreadingHTTPServer):
         *,
         data_root: Path | None = None,
         plugin: GamePlugin | None = None,
+        plugin_spec: str | None = None,
     ) -> None:
         super().__init__(address, LabHandler)
         self.plugin = plugin
+        self.plugin_spec = plugin_spec
         self.rule_keys = plugin.config_rule_keys() if plugin is not None else ()
         self.projects = LabProjects(
             data_root if data_root is not None else DEFAULT_DATA_DIR,
@@ -244,6 +277,12 @@ class LabHandler(BaseHTTPRequestHandler):
             if path == "/api/node-types":
                 self._send_json({"types": descriptors()})
                 return
+            if path == "/api/input-types":
+                self._send_json({
+                    "platforms": platform_descriptors(),
+                    "types": input_descriptors(),
+                })
+                return
             if path.startswith(("/api/", "/screenshots/", "/templates/")):
                 project = self._request_project(parsed.query)
 
@@ -258,6 +297,7 @@ class LabHandler(BaseHTTPRequestHandler):
                         "templates": list_images(project.template_root),
                         "nodes": editor_nodes(document),
                         "version": document["version"],
+                        "platform": document["platform"],
                         "production_conditions": list(config.get("condition_nodes", {})),
                         "revision": revision,
                         "template_scales": document["config"].get("template_scales", [1.0]),
@@ -271,6 +311,24 @@ class LabHandler(BaseHTTPRequestHandler):
                     document = load_workspace(project.review_path, config, rule_keys=self.server.rule_keys)
                     payload = self._export_document(project, document)
                 self._send_json({"document": payload, "count": len(payload["automation_nodes"])})
+                return
+
+            if path == "/api/run-command":
+                with self.server.workspace_lock:
+                    config = json.loads(project.config_path.read_text(encoding="utf-8"))
+                    document = load_workspace(project.review_path, config, rule_keys=self.server.rule_keys)
+                    self._export_document(project, document)
+                default_url = None
+                if self.server.plugin is not None:
+                    default_url = (self.server.plugin.default_url_contains() or "").strip() or None
+                self._send_json({
+                    "command": autorunner_command(
+                        project,
+                        plugin_spec=self.server.plugin_spec,
+                        url_contains=default_url,
+                    ),
+                    "placeholder": default_url is None,
+                })
                 return
 
             if path.startswith("/screenshots/"):
@@ -287,7 +345,7 @@ class LabHandler(BaseHTTPRequestHandler):
                 self._send_file(UI_DIR / "index.html")
                 return
 
-            if path in ("/index.html", "/app.js", "/styles.css"):
+            if path in ("/index.html", "/styles.css") or (path.startswith("/js/") and path.endswith(".js")):
                 self._send_file(resolve_under(UI_DIR, path.lstrip("/")))
                 return
             self._send_json({"error": "Not found"}, status=404)
@@ -492,8 +550,19 @@ def main(argv: list[str] | None = None) -> int:
     except (ImportError, OSError, ValueError, SyntaxError) as exc:
         parser.error(f"--plugin could not be loaded: {exc}")
 
+    plugin_spec = args.plugin
+    if plugin_spec is not None:
+        candidate = Path(plugin_spec)
+        if candidate.is_file():
+            plugin_spec = str(candidate.resolve())
+
     try:
-        server = LabServer(("127.0.0.1", args.port), data_root=args.data_dir, plugin=plugin)
+        server = LabServer(
+            ("127.0.0.1", args.port),
+            data_root=args.data_dir,
+            plugin=plugin,
+            plugin_spec=plugin_spec,
+        )
     except OSError as exc:
         print(f"[WEB LAB] Cannot listen on 127.0.0.1:{args.port}: {exc}", file=sys.stderr)
         return 1

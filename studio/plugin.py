@@ -24,7 +24,7 @@ class RuleContext:
 
 @dataclass
 class ActionContext:
-    cdp: Any
+    session: Any
     action: PlannedAction
     cfg: dict[str, Any]
     vision: Any

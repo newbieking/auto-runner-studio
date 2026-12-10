@@ -185,6 +185,10 @@ def _evaluate_template_match(ctx: EvalContext) -> Evaluation:
             score=hit.score,
             x=hit.x + hit.width // 2,
             y=hit.y + hit.height // 2,
+            left=hit.x,
+            top=hit.y,
+            width=hit.width,
+            height=hit.height,
         )
     return Evaluation(matched=matched, score=hit.score, match=match, overlays=overlays + (box,))
 

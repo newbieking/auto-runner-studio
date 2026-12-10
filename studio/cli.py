@@ -12,7 +12,7 @@ from studio.runtime import AutoRunner
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Generic screen-recognition automation runner")
-    parser.add_argument("--config", type=Path, required=True, help="Node contract JSON (v3 or legacy)")
+    parser.add_argument("--config", type=Path, required=True, help="Node contract JSON (v5, v4, v3, or legacy)")
     parser.add_argument("--templates", type=Path, required=True, help="Template image directory")
     parser.add_argument("--plugin", help="Game plugin module path or .py file exposing PLUGIN")
     parser.add_argument("--dry-run", type=Path, help="Run offline against a PNG file or directory")
