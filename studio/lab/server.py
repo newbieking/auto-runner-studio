@@ -130,6 +130,8 @@ def evaluate_condition(
     condition = descriptor.normalize(node)
     for spec in descriptor.fields:
         if spec.kind == "asset" and spec.key in condition:
+            if not condition[spec.key]:
+                raise ValueError(f"Missing asset: {spec.key}")
             if not resolve_under(project.template_root, condition[spec.key]).is_file():
                 raise ValueError(f"Missing asset: {condition[spec.key]}")
     image = cv2.imread(str(screenshot_path), cv2.IMREAD_COLOR)
@@ -223,8 +225,11 @@ class LabHandler(BaseHTTPRequestHandler):
         payload = export_config(document, rule_keys=self.server.rule_keys)
         for condition in payload["condition_nodes"].values():
             if condition.get("type", "template_match") == "template_match":
-                if not resolve_under(project.template_root, condition["template"]).is_file():
-                    raise ValueError(f"Missing template: {condition['template']}")
+                template = condition.get("template")
+                if not isinstance(template, str) or not template:
+                    raise ValueError("Missing template")
+                if not resolve_under(project.template_root, template).is_file():
+                    raise ValueError(f"Missing template: {template}")
         return payload
 
     def do_GET(self) -> None:

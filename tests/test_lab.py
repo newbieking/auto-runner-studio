@@ -38,19 +38,22 @@ def sample_node():
         "name": "Offers 返回",
         "enabled": True,
         "state": "OFFERS",
-        "condition": {
-            "name": "offers_header",
-            "type": "template_match",
-            "template": "offers_header_gray.png",
-            "threshold": 0.8,
-            "grayscale": True,
-            "scales": [1.0],
-            "space": "screen",
-            "test_screenshots": [
-                {"screenshot": "uploads/offers.png", "expected_match": True},
-                {"screenshot": "uploads/lobby.png", "expected_match": False},
-            ],
-        },
+        "mode": "single",
+        "conditions": [
+            {
+                "name": "offers_header",
+                "type": "template_match",
+                "template": "offers_header_gray.png",
+                "threshold": 0.8,
+                "grayscale": True,
+                "scales": [1.0],
+                "space": "screen",
+                "test_screenshots": [
+                    {"screenshot": "uploads/offers.png", "expected_match": True},
+                    {"screenshot": "uploads/lobby.png", "expected_match": False},
+                ],
+            }
+        ],
         "input_nodes": [
             {"name": "返回", "action": "click", "position": "fixed", "x": 125, "y": 139, "space": "ref", "wait_sec": 2.0}
         ],
@@ -95,8 +98,9 @@ class WebLabTests(unittest.TestCase):
             document = update_workspace(migrate_config({}), [sample_node()])
             save_workspace(path, document)
             loaded = editor_nodes(load_workspace(path, {}))
-            self.assertEqual(loaded[0]["condition"]["template"], "offers_header_gray.png")
-            self.assertEqual(len(loaded[0]["condition"]["test_screenshots"]), 2)
+            self.assertEqual(loaded[0]["mode"], "single")
+            self.assertEqual(loaded[0]["conditions"][0]["template"], "offers_header_gray.png")
+            self.assertEqual(len(loaded[0]["conditions"][0]["test_screenshots"]), 2)
             self.assertEqual(loaded[0]["input_nodes"][0]["x"], 125)
 
     def test_export_emits_conditions_and_automation_nodes(self):
@@ -269,14 +273,14 @@ class WorkspaceApiTests(unittest.TestCase):
         screenshot = self.upload(first, "screenshot")
         draft = self.project_draft(first)
         node = sample_node()
-        node["condition"]["template"] = template
-        node["condition"]["test_screenshots"] = [{"screenshot": screenshot, "expected_match": True}]
+        node["conditions"][0]["template"] = template
+        node["conditions"][0]["test_screenshots"] = [{"screenshot": screenshot, "expected_match": True}]
         draft["nodes"] = [node]
         self.assertEqual(self.request("/api/workspace", draft, project=first)[0], 200)
         matching = {"template": template, "screenshot": screenshot, "scales": [1.0]}
         self.assertEqual(self.request("/api/match", matching, project=first)[0], 200)
         self.assertNotEqual(self.request("/api/match", matching, project=second)[0], 200)
-        batch = {"node": node["condition"], "screenshots": [screenshot]}
+        batch = {"node": node["conditions"][0], "screenshots": [screenshot]}
         self.assertEqual(self.request("/api/conditions/test", batch, project=first)[0], 200)
         self.assertNotEqual(self.request("/api/conditions/test", batch, project=second)[0], 200)
         for route, path in (("templates", template), ("screenshots", screenshot)):
@@ -324,14 +328,17 @@ class WorkspaceApiTests(unittest.TestCase):
             "name": "角标",
             "enabled": True,
             "state": "BADGE",
-            "condition": {
-                "name": "badge_on",
-                "type": "white_badge",
-                "roi": [10, 10, 30, 30],
-                "min_ratio": 0.5,
-                "space": "screen",
-                "test_screenshots": [],
-            },
+            "mode": "single",
+            "conditions": [
+                {
+                    "name": "badge_on",
+                    "type": "white_badge",
+                    "roi": [10, 10, 30, 30],
+                    "min_ratio": 0.5,
+                    "space": "screen",
+                    "test_screenshots": [],
+                }
+            ],
             "input_nodes": [],
         }
         draft = self.project_draft(project)
@@ -339,7 +346,7 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(status, 200, saved)
         status, data = self.request(
             "/api/conditions/test",
-            {"node": node["condition"], "screenshots": ["badge.png"]},
+            {"node": node["conditions"][0], "screenshots": ["badge.png"]},
             project=project,
         )
         self.assertEqual(status, 200, data)
@@ -354,6 +361,61 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertTrue(match["matched"])
         exported = self.request("/api/export", project=project)[1]["document"]
         self.assertEqual(exported["condition_nodes"]["badge_on"]["type"], "white_badge")
+
+    def test_unconfigured_asset_can_be_drafted_but_blocks_export_and_matching(self):
+        project = self.create_project("Draft")
+        draft = self.project_draft(project)
+        node = sample_node()
+        node["conditions"][0]["template"] = None
+        node["conditions"][0]["test_screenshots"] = []
+        draft["nodes"] = [node]
+        status, saved = self.request("/api/workspace", draft, project=project)
+        self.assertEqual(status, 200, saved)
+        self.assertIsNone(saved["nodes"][0]["conditions"][0]["template"])
+        self.assertEqual(self.request("/api/export", project=project)[0], 400)
+        status, data = self.request(
+            "/api/conditions/test",
+            {"node": {"type": "template_match", "template": None}, "screenshots": ["shot.png"]},
+            project=project,
+        )
+        self.assertEqual(status, 400)
+        self.assertIn("Missing asset", data["error"])
+
+    def test_compound_conditions_save_export_and_preserve_click_anchor_order(self):
+        project = self.configured_project()
+        cv2.imwrite(str(self.project_path(project) / "templates" / "second.png"),
+                    np.flipud(np.arange(192, dtype=np.uint8).reshape(8, 8, 3)))
+        draft = self.project_draft(project)
+        node = draft["nodes"][0]
+        self.assertEqual(node["mode"], "single")
+        node["mode"] = "all"
+        node["conditions"].append({
+            "name": "second_banner",
+            "type": "template_match",
+            "template": "second.png",
+            "threshold": 0.8,
+            "scales": [1.0],
+            "space": "screen",
+            "test_screenshots": [],
+        })
+        node["input_nodes"][0]["position"] = "match"
+        node["input_nodes"][0].pop("x", None)
+        node["input_nodes"][0].pop("y", None)
+        status, saved = self.request("/api/workspace", draft, project=project)
+        self.assertEqual(status, 200, saved)
+        projected = next(item for item in saved["nodes"] if item["id"] == node["id"])
+        self.assertEqual(projected["mode"], "all")
+        self.assertEqual([condition["name"] for condition in projected["conditions"]],
+                         ["button", "second_banner"])
+        exported = self.request("/api/export", project=project)[1]["document"]
+        rule = exported["automation_nodes"][0]
+        self.assertEqual(rule["when_all"], ["button", "second_banner"])
+        self.assertNotIn("condition", rule)
+        invalid = self.project_draft(project)
+        invalid["nodes"][0]["mode"] = "single"
+        status, error = self.request("/api/workspace", invalid, project=project)
+        self.assertEqual(status, 400)
+        self.assertIn("Single mode", error["error"])
 
     def test_match_rejects_unknown_condition_types(self):
         project = self.configured_project()
@@ -491,7 +553,7 @@ class WorkspaceApiTests(unittest.TestCase):
         draft_file = self.project_path(project) / "draft.json"
         before = draft_file.read_bytes()
         draft = self.project_draft(project)
-        draft["nodes"][0]["condition"]["template"] = "missing.png"
+        draft["nodes"][0]["conditions"][0]["template"] = "missing.png"
         self.assertEqual(self.request("/api/workspace/validate", draft, project=project)[0], 400)
         self.assertEqual(draft_file.read_bytes(), before)
         self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
@@ -523,10 +585,10 @@ class WorkspaceApiTests(unittest.TestCase):
         template = directory / "templates" / "historical.png"
         cv2.imwrite(str(template), np.zeros((8, 8, 3), dtype=np.uint8))
         draft = self.project_draft(project)
-        draft["nodes"][0]["condition"]["template"] = "historical.png"
+        draft["nodes"][0]["conditions"][0]["template"] = "historical.png"
         self.assertEqual(self.request("/api/workspace", draft, project=project)[0], 200)
         current = self.project_draft(project)
-        current["nodes"][0]["condition"]["template"] = "button.png"
+        current["nodes"][0]["conditions"][0]["template"] = "button.png"
         self.assertEqual(self.request("/api/workspace", current, project=project)[0], 200)
         self.assertNotIn("historical.png", (directory / "draft.json").read_text(encoding="utf-8"))
         self.assertEqual(

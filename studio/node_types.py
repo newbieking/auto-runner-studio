@@ -118,6 +118,9 @@ def _normalize(descriptor: NodeType, value: dict[str, Any]) -> dict[str, Any]:
             continue
         raw = result[spec.key]
         if spec.kind == "asset":
+            if raw is None or raw == "":
+                result[spec.key] = None
+                continue
             if not isinstance(raw, str):
                 raise ValueError("Image paths must be relative asset paths")
             path = image_path(raw)

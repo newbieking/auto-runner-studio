@@ -19,6 +19,9 @@ const state = {
   pickingInput: null,
   mode: null,
   drag: null,
+  activeCondition: 0,
+  roiIndex: 0,
+  cropIndex: 0,
   pendingCrop: null,
   assetKind: "template",
   assetSearch: "",
@@ -67,6 +70,27 @@ function selectedNode() {
   return state.nodes.find((node) => node.id === state.selectedId) || null;
 }
 
+function nodeConditions(node = selectedNode()) {
+  return node?.conditions || [];
+}
+
+function activeCondition() {
+  const conditions = nodeConditions();
+  return conditions[state.activeCondition] || conditions[0] || null;
+}
+
+function descriptorFor(condition) {
+  return condition ? state.nodeTypes.find((type) => type.id === condition.type) || null : null;
+}
+
+function modeLabel(mode) {
+  return { single: "单一条件", all: "全部满足", any: "任一满足" }[mode] || mode;
+}
+
+function conditionNames(node) {
+  return node.conditions.map((condition) => condition.name).join(" / ");
+}
+
 function markDirty() {
   state.dirty = true;
   elements.save.textContent = "保存工作区 *";
@@ -85,12 +109,6 @@ async function requestJson(url, options = {}) {
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
   return data;
-}
-
-function currentDescriptor() {
-  const node = selectedNode();
-  if (!node) return null;
-  return state.nodeTypes.find((type) => type.id === node.condition.type) || null;
 }
 
 function editableTypes() {
@@ -118,18 +136,24 @@ function defaultFieldValue(field) {
   }
 }
 
+function nodeSearchText(node) {
+  return [
+    node.name,
+    node.state,
+    ...node.conditions.flatMap((condition) =>
+      Object.values(condition).filter((value) => typeof value === "string")),
+  ].join(" ").toLowerCase();
+}
+
 function renderNodeList() {
   const query = elements.nodeSearch.value.trim().toLowerCase();
-  const nodes = state.nodes.filter((node) =>
-    [node.name, node.state, node.condition.name, node.condition.template]
-      .join(" ").toLowerCase().includes(query)
-  );
+  const nodes = state.nodes.filter((node) => nodeSearchText(node).includes(query));
   elements.nodeCount.textContent = `${state.nodes.length} 个节点 · ${state.nodes.filter((node) => node.enabled).length} 启用`;
   elements.nodeList.innerHTML = nodes.length ? nodes.map((node) => `
     <button class="node-item" type="button" data-node-id="${escapeHtml(node.id)}" aria-pressed="${node.id === state.selectedId}">
       <span class="node-item-title">${escapeHtml(node.name)}</span>
-      <span class="node-item-meta">${escapeHtml(node.condition.name)}${node.state ? ` · ${escapeHtml(node.state)}` : ""}</span>
-      <span class="node-item-foot">${node.condition.test_screenshots.length} 张测试画面 · ${node.input_nodes.length} 个输入${node.enabled ? "" : " · 已停用"}${node.readonly ? " · 只读" : ""}</span>
+      <span class="node-item-meta">${escapeHtml(modeLabel(node.mode))} · ${escapeHtml(conditionNames(node))}${node.state ? ` · ${escapeHtml(node.state)}` : ""}</span>
+      <span class="node-item-foot">${node.conditions.reduce((count, condition) => count + (condition.test_screenshots || []).length, 0)} 张测试画面 · ${node.input_nodes.length} 个输入${node.enabled ? "" : " · 已停用"}${node.readonly ? " · 只读" : ""}</span>
     </button>
   `).join("") : '<p class="list-empty">没有匹配的节点。</p>';
 }
@@ -156,14 +180,14 @@ function renderEditor() {
     elements.editorPanel.innerHTML = `<div class="panel-heading"><h2>${escapeHtml(node.name)}</h2><span class="pill">只读保留</span></div><div class="editor-section"><p class="section-help">${escapeHtml(node.readonly_reason)}</p><p class="section-help">保存不会丢弃此定义；运行时不支持的类型或字段会阻止导出。</p></div><pre class="export-preview">${escapeHtml(JSON.stringify(node.definition, null, 2))}</pre>`;
     return;
   }
-  const condition = node.condition;
-  const tests = condition.test_screenshots;
+  const tests = node.conditions[0]?.test_screenshots || [];
+  const protectedCondition = node.conditions.some((condition) => state.productionConditions.has(condition.name));
   elements.editorPanel.innerHTML = `
     <div class="panel-heading node-heading">
       <div><p class="eyebrow">MATCH NODE</p><h2>${escapeHtml(node.name)}</h2></div>
       <div class="node-heading-actions">
         <label class="compact-toggle"><input type="checkbox" data-node-field="enabled" ${node.enabled ? "checked" : ""} />启用</label>
-        <button class="text-button danger-text" type="button" data-action="delete-node" ${state.productionConditions.has(condition.name) ? 'disabled title="生产条件可能被业务宏引用，不能从草稿删除"' : ""}>删除节点</button>
+        <button class="text-button danger-text" type="button" data-action="delete-node" ${protectedCondition ? 'disabled title="生产条件可能被业务宏引用，不能从草稿删除"' : ""}>删除节点</button>
       </div>
     </div>
     <div class="editor-section">
@@ -173,7 +197,7 @@ function renderEditor() {
         <label><span>命中后的状态标签</span><input data-node-field="state" value="${escapeHtml(node.state)}" placeholder="例如 STAGE_SELECT" /></label>
       </div>
     </div>
-    ${renderConditionFields(node)}
+    ${renderConditions(node)}
     <div class="editor-section">
       <div class="section-title"><h3>测试画面</h3><span class="pill">${tests.length} 张</span></div>
       <p class="section-help">为节点关联一张或多张页面截图，并指定每张画面应该命中还是不命中。</p>
@@ -218,43 +242,85 @@ function renderEditor() {
   if (state.image) drawPreview();
 }
 
-function renderConditionFields(node) {
-  const descriptor = currentDescriptor();
-  if (!descriptor) {
-    return `<div class="editor-section"><p class="section-help">未知或未注册的节点类型：${escapeHtml(node.condition.type)}</p></div>`;
-  }
-  const assetField = descriptor.fields.find((field) => field.kind === "asset");
+function renderConditions(node) {
+  const types = editableTypes();
   return `
     <div class="editor-section">
-      <div class="section-title"><h3>条件判断</h3><span class="pill">${escapeHtml(descriptor.label)}</span></div>
+      <div class="section-title"><h3>组合条件</h3><span class="pill">${node.conditions.length} 个</span></div>
       <div class="control-grid">
-        <label><span>条件 ID（引用键，不随显示名称变化）</span><input value="${escapeHtml(node.condition.name)}" readonly /></label>
-        ${descriptor.fields.map((field) => renderField(field, node)).join("")}
+        <label><span>判定方式</span>
+          <select data-node-field="mode">
+            <option value="single" ${node.mode === "single" ? "selected" : ""} ${node.conditions.length > 1 ? "disabled" : ""}>单一条件</option>
+            <option value="all" ${node.mode === "all" ? "selected" : ""}>全部满足</option>
+            <option value="any" ${node.mode === "any" ? "selected" : ""}>任一满足</option>
+          </select>
+        </label>
       </div>
-      ${descriptor.description ? `<p class="section-help">${escapeHtml(descriptor.description)}</p>` : ""}
-      ${assetField && node.condition[assetField.key] ? `<div class="template-preview"><img src="${imageUrl("template", node.condition[assetField.key])}" alt="当前模板预览" /><span>${escapeHtml(assetName(node.condition[assetField.key]))}</span></div>` : ""}
+      <p class="section-help">全部/任一按下方顺序匹配；首个提供定位的命中项作为“匹配中心”点击位置。</p>
+      <div class="condition-list">
+        ${node.conditions.map((condition, index) => renderConditionCard(node, condition, index)).join("")}
+      </div>
+      <div class="inline-control add-condition-row">
+        <select id="newConditionType">${types.map((type) => `<option value="${escapeHtml(type.id)}">${escapeHtml(type.label)}</option>`).join("")}</select>
+        <button class="secondary-button" type="button" data-action="add-condition">＋ 添加条件</button>
+      </div>
     </div>`;
 }
 
-function renderField(field, node) {
-  const value = node.condition[field.key];
+function renderConditionCard(node, condition, index) {
+  const descriptor = descriptorFor(condition);
+  const active = index === state.activeCondition;
+  return `
+    <article class="condition-card ${active ? "active" : ""}">
+      <div class="condition-card-head">
+        <button class="condition-card-title" type="button" data-action="select-condition" data-index="${index}">
+          <strong>${escapeHtml(descriptor?.label || condition.type)}</strong>
+          <span>${escapeHtml(condition.name)}</span>
+          ${descriptor?.provides_match_position ? '<span class="pill">定位</span>' : ""}
+        </button>
+        <button class="text-button danger-text" type="button" data-action="remove-condition" data-index="${index}" ${node.conditions.length <= 1 ? "disabled" : ""}>移除</button>
+      </div>
+      ${active ? renderConditionFields(condition, index) : ""}
+    </article>`;
+}
+
+function renderConditionFields(condition, index) {
+  const descriptor = descriptorFor(condition);
+  if (!descriptor) {
+    return `<div class="condition-body"><p class="section-help">未知或未注册的节点类型：${escapeHtml(condition.type)}</p></div>`;
+  }
+  const assetFields = descriptor.fields.filter((field) => field.kind === "asset" && condition[field.key]);
+  return `
+    <div class="condition-body">
+      <div class="control-grid">
+        <label><span>条件 ID（引用键，不随显示名称变化）</span><input value="${escapeHtml(condition.name)}" readonly /></label>
+        ${descriptor.fields.map((field) => renderField(field, condition, index)).join("")}
+      </div>
+      ${descriptor.description ? `<p class="section-help">${escapeHtml(descriptor.description)}</p>` : ""}
+      ${assetFields.map((field) => `<div class="template-preview"><img src="${imageUrl("template", condition[field.key])}" alt="当前模板预览" /><span>${escapeHtml(assetName(condition[field.key]))}</span></div>`).join("")}
+    </div>`;
+}
+
+function renderField(field, condition, index) {
+  const value = condition[field.key];
   const key = escapeHtml(field.key);
+  const position = `data-condition-index="${index}" data-condition-field="${key}"`;
   if (field.kind === "asset") {
     return `<label data-paste-kind="template">
       <span>${escapeHtml(field.label)}</span>
       <span class="inline-control">
-        <select data-condition-field="${key}">${templateOptions(value)}</select>
-        <button class="secondary-button" type="button" data-action="upload-template">上传</button>
-        <button class="secondary-button" type="button" data-action="crop-template" ${state.previewPath ? "" : "disabled"}>框选</button>
+        <select ${position}>${templateOptions(value)}</select>
+        <button class="secondary-button" type="button" data-action="upload-template" data-index="${index}">上传</button>
+        <button class="secondary-button" type="button" data-action="crop-template" data-index="${index}" ${state.previewPath ? "" : "disabled"}>框选</button>
       </span>
       <span class="upload-hint">Ctrl+V 粘贴图片作为模板${field.help ? `；${escapeHtml(field.help)}` : ""}</span>
     </label>`;
   }
   if (field.kind === "boolean") {
-    return `<label class="checkbox-field"><input type="checkbox" data-condition-field="${key}" ${value ? "checked" : ""} /><span>${escapeHtml(field.label)}</span></label>`;
+    return `<label class="checkbox-field"><input type="checkbox" ${position} ${value ? "checked" : ""} /><span>${escapeHtml(field.label)}</span></label>`;
   }
   if (field.kind === "select") {
-    return `<label><span>${escapeHtml(field.label)}</span><select data-condition-field="${key}">${field.options.map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === value ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
+    return `<label><span>${escapeHtml(field.label)}</span><select ${position}>${field.options.map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === value ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
   }
   if (field.kind === "roi") {
     const roi = Array.isArray(value) ? value : [];
@@ -262,9 +328,9 @@ function renderField(field, node) {
     return `<label>
       <span>${escapeHtml(field.label)}</span>
       <span class="inline-control">
-        <input data-condition-field="${key}" value="${escapeHtml(roi.join(", "))}" placeholder="留空表示整张画面" />
-        <button class="secondary-button" type="button" data-action="draw-roi" ${canDraw ? "" : "disabled"}>框选</button>
-        <button class="secondary-button" type="button" data-action="clear-roi" ${roi.length ? "" : "disabled"}>清除</button>
+        <input ${position} value="${escapeHtml(roi.join(", "))}" placeholder="留空表示整张画面" />
+        <button class="secondary-button" type="button" data-action="draw-roi" data-index="${index}" ${canDraw ? "" : "disabled"}>框选</button>
+        <button class="secondary-button" type="button" data-action="clear-roi" data-index="${index}" ${roi.length ? "" : "disabled"}>清除</button>
       </span>
       <span class="upload-hint">在画面预览上拖拽框选；Esc 取消${field.help ? `；${escapeHtml(field.help)}` : ""}</span>
     </label>`;
@@ -275,30 +341,30 @@ function renderField(field, node) {
       field.max !== null && field.max !== undefined ? `max="${field.max}"` : "",
       field.step ? `step="${field.step}"` : "",
     ].filter(Boolean).join(" ");
-    return `<label><span>${escapeHtml(field.label)}</span><input type="number" ${attrs} data-condition-field="${key}" value="${value ?? ""}" /></label>`;
+    return `<label><span>${escapeHtml(field.label)}</span><input type="number" ${attrs} ${position} value="${value ?? ""}" /></label>`;
   }
   if (field.kind === "number_list") {
-    return `<label><span>${escapeHtml(field.label)}</span><input data-condition-field="${key}" value="${escapeHtml((value || []).join(", "))}" /></label>`;
+    return `<label><span>${escapeHtml(field.label)}</span><input ${position} value="${escapeHtml((value || []).join(", "))}" /></label>`;
   }
-  return `<label><span>${escapeHtml(field.label)}</span><input data-condition-field="${key}" value="${escapeHtml(value ?? "")}" /></label>`;
+  return `<label><span>${escapeHtml(field.label)}</span><input ${position} value="${escapeHtml(value ?? "")}" /></label>`;
 }
 
 function renderTestResults() {
   if (!state.testResults.length) return '<p class="validation-empty">调整参数后运行测试，逐张对比实际结果与预期。</p>';
   const passed = state.testResults.filter((item) => item.matched === item.expected_match).length;
   return `<p class="test-summary ${passed === state.testResults.length ? "hit" : "miss"}">${passed} / ${state.testResults.length} 符合预期</p>${state.testResults.map((item) => `
-    <div class="node-test-row"><span title="${escapeHtml(item.screenshot)}">${escapeHtml(assetName(item.screenshot))}</span><span class="${item.matched === item.expected_match ? "node-test-pass" : "node-test-fail"}">${typeof item.score === "number" ? item.score.toFixed(4) : "—"} · ${item.matched ? "命中" : "未命中"}</span></div>
+    <div class="node-test-row"><span title="${escapeHtml(item.screenshot)}">${escapeHtml(assetName(item.screenshot))}</span><span class="${item.matched === item.expected_match ? "node-test-pass" : "node-test-fail"}">${typeof item.score === "number" ? item.score.toFixed(4) : "—"} · ${item.matched ? "命中" : "未命中"}${item.details?.length > 1 ? ` <em class="test-detail">${escapeHtml(item.details.map((detail) => `${detail.name}:${typeof detail.score === "number" ? detail.score.toFixed(3) : "—"}`).join(" · "))}</em>` : ""}</span></div>
   `).join("")}`;
 }
 
 function renderMatchResult() {
   const result = state.preview;
-  if (!result) return '<div><span>分数</span><strong>—</strong></div><div><span>结果</span><strong>—</strong></div><div><span>匹配中心</span><strong>—</strong></div><div><span>匹配尺寸</span><strong>—</strong></div>';
-  const score = typeof result.score === "number" ? result.score.toFixed(4) : "—";
-  const box = (result.overlays || []).find((item) => item.label === "match") || null;
+  if (!result) return '<div><span>判定</span><strong>—</strong></div><div><span>条件得分</span><strong>—</strong></div><div><span>匹配中心</span><strong>—</strong></div><div><span>匹配尺寸</span><strong>—</strong></div>';
+  const scores = result.results.map((item) => `${item.name}: ${typeof item.score === "number" ? item.score.toFixed(4) : "—"}`).join("；");
+  const box = (result.overlays || []).find((item) => item.label.endsWith("match")) || null;
   const center = box ? `${box.x + Math.floor(box.width / 2)}, ${box.y + Math.floor(box.height / 2)}` : "—";
   const size = box ? `${box.width} × ${box.height}` : "—";
-  return `<div><span>分数</span><strong>${score}</strong></div><div><span>结果</span><strong class="${result.matched ? "hit" : "miss"}">${result.matched ? "命中" : "未命中"}</strong></div><div><span>匹配中心</span><strong>${center}</strong></div><div><span>匹配尺寸</span><strong>${size}</strong></div>`;
+  return `<div><span>判定</span><strong class="${result.matched ? "hit" : "miss"}">${result.matched ? "命中" : "未命中"}</strong></div><div><span>条件得分</span><strong class="score-list" title="${escapeHtml(scores)}">${escapeHtml(scores)}</strong></div><div><span>匹配中心</span><strong>${center}</strong></div><div><span>匹配尺寸</span><strong>${size}</strong></div>`;
 }
 
 function renderInputs() {
@@ -313,13 +379,13 @@ function renderInputs() {
   }
   elements.inputPanel.innerHTML = `
     <div class="panel-heading"><div><p class="eyebrow">INPUT SEQUENCE</p><h2>模拟输入节点</h2></div><span class="pill">${node.input_nodes.length} 个</span></div>
-    <div class="flow-origin"><span class="flow-dot"></span><div><strong>${escapeHtml(node.condition.name)}</strong><p>匹配成功后按顺序执行</p></div></div>
+    <div class="flow-origin"><span class="flow-dot"></span><div><strong>${escapeHtml(modeLabel(node.mode))} · ${escapeHtml(conditionNames(node))}</strong><p>条件满足后按顺序执行</p></div></div>
     <div class="input-list">
       ${node.input_nodes.length ? node.input_nodes.map((item, index) => renderInput(item, index, node.input_nodes.length)).join("") : '<p class="validation-empty input-empty">尚未添加输入。可添加点击、拖拽或等待节点。</p>'}
     </div>
     <div class="input-footer">
       <button class="secondary-button full-width" type="button" data-action="add-input">＋ 添加输入节点</button>
-      <p class="upload-hint">固定坐标遵循所选坐标空间；“匹配中心”直接使用当前模板命中位置。</p>
+      <p class="upload-hint">固定坐标遵循所选坐标空间；“匹配中心”使用组合条件中首个提供定位的命中位置。</p>
     </div>
   `;
 }
@@ -365,14 +431,20 @@ function selectNode(id) {
   state.pickingInput = null;
   state.mode = null;
   state.drag = null;
+  state.activeCondition = 0;
   state.pendingCrop = null;
   renderAll();
 }
 
+function nextConditionName() {
+  const used = new Set(state.nodes.flatMap((node) => node.conditions.map((condition) => condition.name)));
+  let suffix = 1;
+  while (used.has(`new_match_${suffix}`)) suffix += 1;
+  return `new_match_${suffix}`;
+}
+
 function defaultConditionFor(type) {
-  let suffix = state.nodes.length + 1;
-  while (state.nodes.some((node) => node.condition.name === `new_match_${suffix}`)) suffix += 1;
-  const condition = { name: `new_match_${suffix}`, type: type.id };
+  const condition = { name: nextConditionName(), type: type.id };
   for (const field of type.fields) condition[field.key] = defaultFieldValue(field);
   condition.test_screenshots = [];
   return condition;
@@ -390,7 +462,8 @@ function addNode() {
     name: `新匹配节点 ${suffix}`,
     enabled: true,
     state: "",
-    condition: defaultConditionFor(type),
+    mode: "single",
+    conditions: [defaultConditionFor(type)],
     input_nodes: [],
   });
   markDirty();
@@ -409,9 +482,9 @@ async function uploadImage(kind, file, target = "node") {
   if (kind === "template") {
     state.templates.push(item);
     state.templates.sort((a, b) => a.path.localeCompare(b.path));
-    const node = selectedNode();
-    if (node && target === "node") {
-      node.condition.template = item.path;
+    const condition = activeCondition();
+    if (condition && target === "node") {
+      condition.template = item.path;
       state.preview = null;
       markDirty();
     }
@@ -419,7 +492,7 @@ async function uploadImage(kind, file, target = "node") {
     state.corpus.push(item);
     const node = selectedNode();
     if (node && target === "node") {
-      node.condition.test_screenshots.push({ screenshot: item.path, expected_match: true });
+      node.conditions[0].test_screenshots.push({ screenshot: item.path, expected_match: true });
       await selectPreview(item.path);
       markDirty();
     }
@@ -446,18 +519,51 @@ async function selectPreview(path) {
   if (token !== state.previewToken) return;
   state.image = image;
   drawPreview();
-  if (node.condition.template) {
-    const result = await requestJson("/api/match", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ screenshot: path, ...node.condition }),
-    });
-    if (token !== state.previewToken) return;
-    state.preview = result;
-    drawPreview();
-    const resultNode = $("#matchResult");
-    if (resultNode) resultNode.outerHTML = renderMatchResult();
+  const preview = await evaluateNodePreview(node, path, token);
+  if (token !== state.previewToken || !preview) return;
+  state.preview = preview;
+  drawPreview();
+  const resultNode = $("#matchResult");
+  if (resultNode) resultNode.outerHTML = renderMatchResult();
+}
+
+function missingAssets(condition) {
+  const descriptor = descriptorFor(condition);
+  return !descriptor || descriptor.fields.some((field) => field.kind === "asset" && !condition[field.key]);
+}
+
+async function evaluateNodePreview(node, path, token) {
+  const results = [];
+  for (const condition of node.conditions) {
+    if (missingAssets(condition)) {
+      results.push({ name: condition.name, matched: false, overlays: [], missing: true });
+      continue;
+    }
+    try {
+      const result = await requestJson("/api/match", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ screenshot: path, ...condition }),
+      });
+      if (token !== state.previewToken) return null;
+      results.push({ name: condition.name, ...result });
+    } catch (error) {
+      if (token !== state.previewToken) return null;
+      results.push({ name: condition.name, matched: false, overlays: [], error: error.message });
+    }
   }
+  return aggregatePreview(node, results);
+}
+
+function aggregatePreview(node, results) {
+  const matched = node.mode === "all"
+    ? results.every((item) => item.matched)
+    : results.some((item) => item.matched);
+  const overlays = results.flatMap((item) => (item.overlays || []).map((overlay) => ({
+    ...overlay,
+    label: results.length > 1 && overlay.label ? `${item.name}:${overlay.label}` : overlay.label,
+  })));
+  return { matched, results, overlays };
 }
 
 function drawPreview() {
@@ -540,19 +646,20 @@ function finishDrag() {
     return;
   }
   if (mode === "roi") {
-    commitRoi(clampRect(rect));
+    commitRoi(clampRect(rect), state.roiIndex);
   } else if (mode === "crop") {
-    state.pendingCrop = clampRect(rect);
+    state.pendingCrop = { ...clampRect(rect), index: state.cropIndex };
     renderEditor();
   } else {
     drawPreview();
   }
 }
 
-async function commitRoi(rect) {
+async function commitRoi(rect, index) {
   const node = selectedNode();
-  if (!node || node.readonly) return;
-  node.condition.roi = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+  const condition = node?.conditions?.[index];
+  if (!node || node.readonly || !condition) return;
+  condition.roi = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
   markDirty();
   renderEditor();
   if (state.previewPath) {
@@ -563,17 +670,18 @@ async function commitRoi(rect) {
 async function confirmCrop() {
   const node = selectedNode();
   const rect = state.pendingCrop;
-  if (!node || node.readonly || !rect || !state.previewPath) return;
+  const condition = node?.conditions?.[rect?.index ?? 0];
+  if (!node || node.readonly || !rect || !condition || !state.previewPath) return;
   const item = await requestJson("/api/templates/crop", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ screenshot: state.previewPath, ...rect }),
+    body: JSON.stringify({ screenshot: state.previewPath, x: rect.x, y: rect.y, width: rect.width, height: rect.height }),
   });
   state.pendingCrop = null;
   state.templates.push(item);
   state.templates.sort((a, b) => a.path.localeCompare(b.path));
-  const assetField = currentDescriptor()?.fields.find((field) => field.kind === "asset");
-  if (assetField) node.condition[assetField.key] = item.path;
+  const assetField = descriptorFor(condition)?.fields.find((field) => field.kind === "asset");
+  if (assetField) condition[assetField.key] = item.path;
   markDirty();
   renderAll();
   if (state.previewPath) {
@@ -585,17 +693,28 @@ async function confirmCrop() {
 
 async function testNode() {
   const node = selectedNode();
-  if (!node || !node.condition.test_screenshots.length) return showToast("请先关联至少一张测试画面");
-  const data = await requestJson("/api/conditions/test", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      node: node.condition,
-      screenshots: node.condition.test_screenshots.map((item) => item.screenshot),
-    }),
+  const tests = node?.conditions[0]?.test_screenshots || [];
+  if (!node || !tests.length) return showToast("请先关联至少一张测试画面");
+  if (node.conditions.some(missingAssets)) return showToast("请先为每个条件选择模板或上传资源");
+  const screenshots = tests.map((item) => item.screenshot);
+  const rows = [];
+  for (const condition of node.conditions) {
+    const data = await requestJson("/api/conditions/test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ node: condition, screenshots }),
+    });
+    rows.push(data.results);
+  }
+  state.testResults = tests.map((item, index) => {
+    const details = node.conditions.map((condition, position) => ({ name: condition.name, ...rows[position][index] }));
+    const matched = node.mode === "all"
+      ? details.every((detail) => detail.matched)
+      : details.some((detail) => detail.matched);
+    const scores = details.map((detail) => detail.score).filter((score) => typeof score === "number");
+    const score = scores.length ? (node.mode === "all" ? Math.min(...scores) : Math.max(...scores)) : undefined;
+    return { screenshot: item.screenshot, expected_match: item.expected_match, matched, score, details };
   });
-  const expected = new Map(node.condition.test_screenshots.map((item) => [item.screenshot, item.expected_match]));
-  state.testResults = data.results.map((item) => ({ ...item, expected_match: expected.get(item.screenshot) }));
   const results = $("#testResults");
   if (results) results.outerHTML = `<div id="testResults" class="test-results">${renderTestResults()}</div>`;
 }
@@ -631,15 +750,15 @@ async function exportConfig() {
 }
 
 function usageCount(kind, path) {
+  const conditions = state.nodes.flatMap((node) => node.conditions);
   if (kind === "template") {
-    return state.nodes.reduce((count, node) => {
-      const descriptor = state.nodeTypes.find((type) => type.id === node.condition.type);
-      const field = descriptor?.fields.find((item) => item.kind === "asset");
-      return count + Number(Boolean(field) && node.condition[field.key] === path);
+    return conditions.reduce((count, condition) => {
+      const field = descriptorFor(condition)?.fields.find((item) => item.kind === "asset");
+      return count + Number(Boolean(field) && condition[field.key] === path);
     }, 0);
   }
-  return state.nodes.reduce(
-    (count, node) => count + Number((node.condition.test_screenshots || []).some((item) => item.screenshot === path)),
+  return conditions.reduce(
+    (count, condition) => count + Number((condition.test_screenshots || []).some((item) => item.screenshot === path)),
     0,
   );
 }
@@ -686,38 +805,50 @@ function handleEditorChange(event) {
   let refreshPreview = false;
   if (target.matches("[data-node-field]")) {
     const field = target.dataset.nodeField;
-    node[field] = target.type === "checkbox" ? target.checked : target.value;
-    if (field === "name") renderNodeList();
+    if (field === "mode") {
+      if (target.value === "single" && node.conditions.length > 1) {
+        showToast("包含多个条件时不能切换为单一条件");
+        renderEditor();
+        return;
+      }
+      node.mode = target.value;
+    } else {
+      node[field] = target.type === "checkbox" ? target.checked : target.value;
+    }
+    renderNodeList();
   } else if (target.matches("[data-condition-field]")) {
+    const index = Number(target.dataset.conditionIndex);
+    const condition = node.conditions[index];
+    if (!condition) return;
     const field = target.dataset.conditionField;
-    const spec = currentDescriptor()?.fields.find((item) => item.key === field);
+    const spec = descriptorFor(condition)?.fields.find((item) => item.key === field);
     if (!spec) return;
     if (spec.kind === "asset") {
-      node.condition[field] = target.value;
+      condition[field] = target.value;
       state.preview = null;
       state.testResults = [];
       renderEditor();
       if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
     } else if (spec.kind === "boolean") {
-      node.condition[field] = target.checked;
+      condition[field] = target.checked;
       state.testResults = [];
       if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
     } else if (spec.kind === "number_list") {
-      node.condition[field] = target.value.split(",").map((value) => Number(value.trim())).filter(Number.isFinite);
+      condition[field] = target.value.split(",").map((value) => Number(value.trim())).filter(Number.isFinite);
       refreshPreview = event.type === "change";
     } else if (spec.kind === "roi") {
       const values = target.value.split(",").map((value) => Number(value.trim()));
-      node.condition[field] = values.length === 4 && values.every(Number.isFinite) ? values : null;
+      condition[field] = values.length === 4 && values.every(Number.isFinite) ? values : null;
       refreshPreview = event.type === "change";
     } else if (spec.kind === "number") {
-      node.condition[field] = Number(target.value);
+      condition[field] = Number(target.value);
       refreshPreview = event.type === "change";
     } else {
-      node.condition[field] = target.value;
+      condition[field] = target.value;
       refreshPreview = event.type === "change";
     }
   } else if (target.matches("[data-test-field]")) {
-    node.condition.test_screenshots[Number(target.dataset.testIndex)].expected_match = target.checked;
+    node.conditions[0].test_screenshots[Number(target.dataset.testIndex)].expected_match = target.checked;
     state.testResults = [];
     renderEditor();
   }
@@ -766,19 +897,47 @@ async function handleAction(button) {
     markDirty();
     selectNode(state.nodes[0]?.id || null);
   } else if (action === "upload-template") {
+    state.activeCondition = Number(button.dataset.index ?? state.activeCondition);
     $("#templateUploadInput").click();
   } else if (action === "upload-screenshot") {
     $("#screenshotUploadInput").click();
+  } else if (action === "add-condition" && node) {
+    const typeId = $("#newConditionType")?.value;
+    const type = state.nodeTypes.find((item) => item.id === typeId) || editableTypes()[0];
+    if (!type) return showToast("没有可用的节点类型");
+    node.conditions.push(defaultConditionFor(type));
+    if (node.mode === "single") node.mode = "all";
+    state.activeCondition = node.conditions.length - 1;
+    state.testResults = [];
+    markDirty();
+    renderAll();
+  } else if (action === "remove-condition" && node) {
+    if (node.conditions.length <= 1) return showToast("至少保留一个条件");
+    const removedIndex = Number(button.dataset.index);
+    const [removed] = node.conditions.splice(removedIndex, 1);
+    if (removedIndex === 0 && removed.test_screenshots?.length) {
+      node.conditions[0].test_screenshots = [...removed.test_screenshots, ...(node.conditions[0].test_screenshots || [])];
+    }
+    if (node.conditions.length === 1) node.mode = "single";
+    state.activeCondition = Math.max(0, Math.min(state.activeCondition, node.conditions.length - 1));
+    state.testResults = [];
+    state.preview = null;
+    markDirty();
+    renderAll();
+    if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
+  } else if (action === "select-condition" && node) {
+    state.activeCondition = Number(button.dataset.index);
+    renderEditor();
   } else if (action === "add-test" && node) {
     const path = $("#testScreenshotSelect").value;
     if (!path) return showToast("请选择一张测试画面");
-    if (node.condition.test_screenshots.some((item) => item.screenshot === path)) return showToast("该画面已关联");
-    node.condition.test_screenshots.push({ screenshot: path, expected_match: true });
+    if (node.conditions[0].test_screenshots.some((item) => item.screenshot === path)) return showToast("该画面已关联");
+    node.conditions[0].test_screenshots.push({ screenshot: path, expected_match: true });
     markDirty();
     renderAll();
     await selectPreview(path);
   } else if (action === "remove-test" && node) {
-    node.condition.test_screenshots.splice(Number(button.dataset.index), 1);
+    node.conditions[0].test_screenshots.splice(Number(button.dataset.index), 1);
     markDirty();
     renderAll();
   } else if (action === "preview") {
@@ -812,15 +971,21 @@ async function handleAction(button) {
     renderInputs();
   } else if (action === "draw-roi" && node) {
     if (!state.image) return showToast("请先选择一张测试画面");
+    state.activeCondition = Number(button.dataset.index ?? state.activeCondition);
+    state.roiIndex = state.activeCondition;
     state.mode = "roi";
     showToast("在画面上拖拽框选 ROI，Esc 取消");
   } else if (action === "clear-roi" && node) {
-    node.condition.roi = null;
+    const condition = node.conditions[Number(button.dataset.index ?? state.activeCondition)];
+    if (!condition) return;
+    condition.roi = null;
     markDirty();
     renderEditor();
     if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
   } else if (action === "crop-template") {
     if (!state.image || !state.previewPath) return showToast("请先选择一张测试画面");
+    state.activeCondition = Number(button.dataset.index ?? state.activeCondition);
+    state.cropIndex = state.activeCondition;
     state.mode = "crop";
     showToast("在画面上拖拽框选模板区域，Esc 取消");
   } else if (action === "confirm-crop") {

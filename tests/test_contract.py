@@ -120,7 +120,8 @@ def legacy_node(*, input_nodes=None):
 def new_editor_node(node_id="new_node", condition_id="new_condition"):
     return {
         "id": node_id, "name": "New node", "enabled": True, "state": "NEW",
-        "condition": {"name": condition_id, **template("new")},
+        "mode": "single",
+        "conditions": [{"name": condition_id, **template("new")}],
         "input_nodes": [{"action": "wait", "wait_sec": 0.2}],
     }
 
@@ -168,20 +169,28 @@ class NodeContractTests(unittest.TestCase):
         document = migrate(source)
         nodes = editor_nodes(document)
         self.assertEqual([node["id"] for node in nodes], [rule["id"] for rule in document["automation_nodes"]])
-        self.assertFalse(nodes[0]["readonly"])
-        self.assertTrue(nodes[1]["readonly"])
-        self.assertTrue(nodes[2]["readonly"])
+        self.assertEqual(nodes[0]["mode"], "single")
+        self.assertEqual(nodes[1]["mode"], "all")
+        self.assertEqual(nodes[2]["mode"], "any")
+        self.assertEqual([condition["name"] for condition in nodes[1]["conditions"]], ["all_b", "all_a"])
+        self.assertEqual([condition["name"] for condition in nodes[2]["conditions"]], ["any_b", "any_a"])
+        self.assertFalse(any(node["readonly"] for node in nodes))
         self.assertEqual(update(document, nodes), document)
         compiled = compile_doc(document)
         self.assertEqual(compiled["automation_nodes"], document["automation_nodes"])
         self.assertEqual(compiled["condition_nodes"], source["condition_nodes"])
         self.assertEqual(export(document), document)
-        for index in (1, 2):
-            with self.subTest(rule=index):
-                changed = deepcopy(nodes)
-                changed[index]["input_nodes"].reverse()
-                with self.assertRaisesRegex(ValueError, "Read-only"):
-                    update(document, changed)
+        changed = deepcopy(nodes)
+        changed[1]["input_nodes"].reverse()
+        updated = update(document, changed)
+        self.assertEqual(updated["automation_nodes"][1]["input_nodes"],
+                         list(reversed(document["automation_nodes"][1]["input_nodes"])))
+        self.assertEqual(updated["automation_nodes"][1]["when_all"], ["all_b", "all_a"])
+        changed = deepcopy(nodes)
+        changed[2]["conditions"][0]["threshold"] = 0.6
+        updated = update(document, changed)
+        self.assertEqual(updated["condition_nodes"]["any_b"]["threshold"], 0.6)
+        self.assertEqual(updated["automation_nodes"][2]["when_any"], ["any_b", "any_a"])
 
     def test_unknown_conditions_fields_and_actions_are_readonly_preserved_and_unpublishable(self):
         variants = {
@@ -201,7 +210,7 @@ class NodeContractTests(unittest.TestCase):
                 self.assertTrue(nodes[0]["readonly"])
                 self.assertTrue(nodes[0]["readonly_reason"])
                 self.assertEqual(nodes[0]["definition"], {
-                    "condition": document["condition_nodes"]["button"],
+                    "conditions": [document["condition_nodes"]["button"]],
                     "automation": document["automation_nodes"][0],
                 })
                 self.assertEqual(update(document, nodes), before)
@@ -240,7 +249,7 @@ class NodeContractTests(unittest.TestCase):
         for index in range(2):
             with self.subTest(index=index):
                 changed = deepcopy(nodes)
-                changed[index]["condition"]["threshold"] = 0.42
+                changed[index]["conditions"][0]["threshold"] = 0.42
                 with self.assertRaisesRegex(ValueError, "Read-only"):
                     update(document, changed)
         with self.assertRaisesRegex(ValueError, "Read-only"):
@@ -262,7 +271,7 @@ class NodeContractTests(unittest.TestCase):
     def test_condition_id_cannot_be_renamed(self):
         document = migrate(production())
         nodes = editor_nodes(document)
-        nodes[0]["condition"]["name"] = "renamed_condition"
+        nodes[0]["conditions"][0]["name"] = "renamed_condition"
         with self.assertRaisesRegex(ValueError, "Condition IDs are immutable"):
             update(document, nodes)
 
@@ -520,7 +529,7 @@ class NodeContractTests(unittest.TestCase):
         before = deepcopy(document)
         nodes = editor_nodes(document)
         nodes[0].update(name="Edited sequence", state="EDITED", enabled=True)
-        nodes[0]["condition"]["threshold"] = 0.93
+        nodes[0]["conditions"][0]["threshold"] = 0.93
         nodes[0]["input_nodes"] = [
             {"action": "click", "position": "match", "enabled": True, "wait_sec": 0.12},
             {"action": "wait", "enabled": False, "wait_sec": 99.0},
@@ -548,6 +557,54 @@ class NodeContractTests(unittest.TestCase):
         ])
         self.assertEqual(document, before)
         self.assertEqual(compiled, compile_doc(updated))
+
+    def test_compound_node_exports_ordered_when_all_and_uses_first_hit_for_clicks(self):
+        source = production()
+        source["condition_nodes"].update({"banner": template("banner"), "footer": template("footer")})
+        rule = source["automation_nodes"][0]
+        rule.pop("condition")
+        rule["enabled"] = True
+        rule["when_all"] = ["button", "banner", "footer"]
+        document = migrate(source)
+        nodes = editor_nodes(document)
+        self.assertFalse(nodes[0]["readonly"])
+        self.assertEqual(nodes[0]["mode"], "all")
+        self.assertEqual([condition["name"] for condition in nodes[0]["conditions"]],
+                         ["button", "banner", "footer"])
+        nodes[0]["conditions"][1]["threshold"] = 0.7
+        updated = update(document, nodes)
+        self.assertEqual(updated["condition_nodes"]["banner"]["threshold"], 0.7)
+        self.assertEqual(updated["automation_nodes"][0]["when_all"], ["button", "banner", "footer"])
+        resolver = AutomationResolver(compile_doc(updated))
+        snapshot = ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 321, 234),
+            "banner": MatchResult("banner", 0.93, 10, 10),
+            "footer": MatchResult("footer", 0.91, 500, 500),
+        })
+        planned = resolver.resolve(snapshot)
+        self.assertEqual((planned.inputs[0].x, planned.inputs[0].y), (321, 234))
+        partial = ConditionSnapshot(matches={
+            "button": MatchResult("button", 0.99, 321, 234),
+            "banner": MatchResult("banner", 0.93, 10, 10),
+        })
+        self.assertIsNone(resolver.resolve(partial))
+
+    def test_compound_editing_adds_conditions_and_rejects_inconsistent_single_mode(self):
+        document = migrate({"condition_nodes": {"button": template()}})
+        nodes = editor_nodes(document)
+        self.assertEqual(nodes[0]["mode"], "single")
+        nodes[0]["mode"] = "any"
+        nodes[0]["conditions"].append({"name": "extra", **template("extra")})
+        updated = update(document, nodes)
+        rule = updated["automation_nodes"][0]
+        self.assertEqual(rule["id"], nodes[0]["id"])
+        self.assertEqual(rule["when_any"], ["button", "extra"])
+        projected = editor_nodes(updated)[0]
+        self.assertEqual(projected["mode"], "any")
+        self.assertEqual([condition["name"] for condition in projected["conditions"]], ["button", "extra"])
+        nodes[0]["mode"] = "single"
+        with self.assertRaisesRegex(ValueError, "Single mode"):
+            update(document, nodes)
 
 
 if __name__ == "__main__":

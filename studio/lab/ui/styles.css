@@ -131,6 +131,18 @@ input:focus-visible, select:focus-visible, button:focus-visible { outline: 3px s
 .upload-hint { color: var(--muted); font-size: 11px; line-height: 1.5; }
 .template-preview { display: grid; justify-items: center; gap: 8px; padding: 14px; border: 1px dashed var(--separator); border-radius: 6px; background: #fafcfc; color: var(--muted); font-size: 11px; }
 .template-preview img { max-width: 100%; max-height: 110px; object-fit: contain; }
+.condition-list { display: grid; gap: 10px; }
+.condition-card { border: 1px solid var(--separator); border-radius: 6px; background: #fcfdfd; overflow: hidden; }
+.condition-card.active { border-color: #b9d8d3; }
+.condition-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 12px; background: #f8fafb; }
+.condition-card.active .condition-card-head { background: var(--selected); }
+.condition-card-title { display: flex; align-items: center; gap: 8px; min-width: 0; border: 0; padding: 0; background: transparent; color: var(--text); text-align: left; font-size: 12px; }
+.condition-card-title span:not(.pill) { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font-size: 11px; }
+.condition-body { display: grid; gap: 12px; padding: 12px; border-top: 1px solid #edf1f3; }
+.add-condition-row { align-items: center; }
+.add-condition-row select { max-width: 180px; }
+.score-list { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; font-weight: 500; }
+.test-detail { color: var(--muted); font-style: normal; }
 
 .test-add-row { align-items: center; }
 .test-list { display: grid; gap: 7px; max-height: 310px; overflow-y: auto; }
