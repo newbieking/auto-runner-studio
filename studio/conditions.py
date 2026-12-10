@@ -7,6 +7,7 @@ from typing import Any, Iterable
 
 import numpy as np
 
+from studio.node_types import EvalContext, Evaluation, VisionTemplateSource, node_type
 from studio.vision import MatchResult, ScreenVision
 
 
@@ -24,6 +25,7 @@ class ConditionEvaluator:
         self.cfg = cfg
         self.vision = vision
         self.nodes = cfg.get("condition_nodes", {})
+        self.templates = VisionTemplateSource(vision)
 
     def evaluate(
         self,
@@ -38,23 +40,12 @@ class ConditionEvaluator:
             node = self.nodes.get(name)
             if not isinstance(node, dict) or not bool(node.get("enabled", True)):
                 continue
-            node_type = node.get("type", "template_match")
-            if node_type == "template_match":
-                match = self.match(img, name)
-                if match is not None:
-                    matches[name] = match
-            elif node_type == "white_badge":
-                roi = node.get("roi")
-                if roi is not None:
-                    flags[name] = self.vision.has_white_badge(
-                        img,
-                        [int(value) for value in roi],
-                        min_ratio=float(node.get("min_ratio", 0.15)),
-                    )
-            elif node_type == "transition":
-                flags[name] = self.vision.is_transition_frame(img)
-            else:
-                raise ValueError(f"Unsupported condition node type: {node_type}")
+            descriptor = self._descriptor(node)
+            evaluation = self.evaluate_node(img, node)
+            if evaluation.match is not None:
+                matches[name] = evaluation.match
+            elif not descriptor.provides_match_position:
+                flags[name] = evaluation.matched
 
         return ConditionSnapshot(matches=matches, flags=flags)
 
@@ -62,13 +53,29 @@ class ConditionEvaluator:
         node = self.nodes.get(name)
         if not isinstance(node, dict) or not bool(node.get("enabled", True)):
             return None
-        if node.get("type", "template_match") != "template_match":
-            raise ValueError(f"Condition '{name}' is not a template_match node")
-        return self.vision.match_template(
-            img,
-            name=str(node.get("template", name)).removesuffix(".png"),
-            threshold=float(node.get("threshold", 0.85)),
-            roi=node.get("roi"),
-            scales=node.get("scales", self.cfg.get("template_scales")),
-            grayscale=bool(node.get("grayscale", False)),
+        descriptor = self._descriptor(node)
+        if not descriptor.provides_match_position:
+            raise ValueError(f"Condition '{name}' does not provide a match position")
+        return self.evaluate_node(img, node).match
+
+    def evaluate_node(self, img: np.ndarray, node: dict[str, Any]) -> Evaluation:
+        descriptor = self._descriptor(node)
+        return descriptor.evaluate(
+            EvalContext(
+                image=img,
+                condition=node,
+                templates=self.templates,
+                default_scales=self._default_scales(),
+            )
         )
+
+    def _descriptor(self, node: dict[str, Any]):
+        kind = str(node.get("type", "template_match"))
+        descriptor = node_type(kind)
+        if descriptor is None:
+            raise ValueError(f"Unsupported condition node type: {kind}")
+        return descriptor
+
+    def _default_scales(self) -> tuple[float, ...] | None:
+        scales = self.cfg.get("template_scales")
+        return tuple(float(scale) for scale in scales) if scales else None

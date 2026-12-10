@@ -20,6 +20,7 @@ from studio.contract import (
     validate_document,
     validate_input,
 )
+from studio.node_types import node_type
 
 
 def editor_nodes(document: dict[str, Any]) -> list[dict[str, Any]]:
@@ -33,14 +34,22 @@ def editor_nodes(document: dict[str, Any]) -> list[dict[str, Any]]:
         condition["name"] = name
         condition.setdefault("type", "template_match")
         condition.setdefault("test_screenshots", [])
-        condition.setdefault("threshold", 0.85)
-        condition.setdefault("grayscale", False)
-        condition.setdefault("scales", document["config"].get("template_scales", [1.0]))
-        condition.setdefault("roi", None)
-        condition.setdefault("space", "layout" if raw.get("frame") == "live" else "ref")
+        descriptor = node_type(str(condition["type"]))
         problem = condition_issue(raw)
-        if not problem and condition["type"] != "template_match":
-            problem = "此条件类型尚无编辑表单，原始定义保持不变"
+        if descriptor is not None:
+            for spec in descriptor.fields:
+                if spec.key in condition:
+                    continue
+                default = spec.default
+                if callable(default):
+                    default = default(raw, document)
+                elif spec.config_default:
+                    configured = document["config"].get(spec.config_default)
+                    if configured is not None:
+                        default = configured
+                condition[spec.key] = deepcopy(default)
+            if not problem and not descriptor.editable:
+                problem = descriptor.description or f"节点类型 {descriptor.id} 暂不支持在工作台中编辑"
         if rule:
             problem = problem or rule_issue(rule)
             if "condition" not in rule:
@@ -120,8 +129,10 @@ def update_workspace(
             condition["editor_id"] = node_id
             result["condition_nodes"][name] = condition
         condition = result["condition_nodes"][name]
-        if condition.get("type", "template_match") != "template_match" or condition_issue(condition):
-            raise ValueError("New or edited conditions must use supported template fields")
+        descriptor = node_type(str(condition.get("type", "template_match")))
+        problem = condition_issue(condition)
+        if problem or descriptor is None or not descriptor.editable:
+            raise ValueError(problem or "Condition type is not editable in this workspace")
         raw_inputs = node.get("input_nodes", [])
         if not isinstance(raw_inputs, list):
             raise ValueError("input_nodes must be a list")

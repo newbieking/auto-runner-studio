@@ -18,6 +18,61 @@ class MatchResult:
     y: int
 
 
+@dataclass(frozen=True)
+class TemplateHit:
+    score: float
+    scale: float
+    x: int
+    y: int
+    width: int
+    height: int
+
+
+def match_template_array(
+    image: np.ndarray,
+    template: np.ndarray,
+    *,
+    roi: list[int] | None = None,
+    scales: tuple[float, ...] | None = None,
+    grayscale: bool = False,
+) -> TemplateHit | None:
+    """Return the best template hit inside the image or ROI, ignoring any threshold."""
+    ox, oy = 0, 0
+    search = image
+    if roi is not None:
+        x1, y1, x2, y2 = roi
+        ox, oy = max(0, x1), max(0, y1)
+        search = image[oy:y2, ox:x2]
+
+    if grayscale:
+        search = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
+        template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
+
+    best: TemplateHit | None = None
+    for sc in scales or (1.0,):
+        if sc <= 0:
+            continue
+        scaled = (
+            template
+            if sc == 1.0
+            else cv2.resize(template, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
+        )
+        if search.shape[0] < scaled.shape[0] or search.shape[1] < scaled.shape[1]:
+            continue
+        res = cv2.matchTemplate(search, scaled, cv2.TM_CCOEFF_NORMED)
+        _, max_val, _, max_loc = cv2.minMaxLoc(res)
+        if best is None or max_val > best.score:
+            best = TemplateHit(
+                score=float(max_val),
+                scale=float(sc),
+                x=int(ox + max_loc[0]),
+                y=int(oy + max_loc[1]),
+                width=int(scaled.shape[1]),
+                height=int(scaled.shape[0]),
+            )
+    return best
+
+
 class ScreenVision:
     """Template-based UI detector with optional ROI constraints and HSV state checks."""
 
@@ -38,6 +93,9 @@ class ScreenVision:
     @property
     def loaded_templates(self) -> list[str]:
         return list(self._templates.keys())
+
+    def template(self, name: str) -> np.ndarray | None:
+        return self._templates.get(name.removesuffix(".png"))
 
     @staticmethod
     def is_transition_frame(img: np.ndarray, header_height: int = 96) -> bool:
@@ -89,39 +147,24 @@ class ScreenVision:
 
         `scales` compensates for CSS scaling of the rendered canvas.
         """
-        tpl = self._templates.get(name)
+        tpl = self._templates.get(name.removesuffix(".png"))
         if tpl is None:
             return None
-
-        ox, oy = 0, 0
-        search = img
-        if roi is not None:
-            x1, y1, x2, y2 = roi
-            ox, oy = max(0, x1), max(0, y1)
-            search = img[oy:y2, ox:x2]
-
-        if grayscale:
-            search = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
-            tpl = cv2.cvtColor(tpl, cv2.COLOR_BGR2GRAY)
-
-        best: MatchResult | None = None
-        for sc in scales or [1.0]:
-            scaled = (
-                tpl
-                if sc == 1.0
-                else cv2.resize(tpl, None, fx=sc, fy=sc, interpolation=cv2.INTER_AREA)
-            )
-            if search.shape[0] < scaled.shape[0] or search.shape[1] < scaled.shape[1]:
-                continue
-            res = cv2.matchTemplate(search, scaled, cv2.TM_CCOEFF_NORMED)
-            _, max_val, _, max_loc = cv2.minMaxLoc(res)
-            if max_val < threshold:
-                continue
-            cx = ox + int(max_loc[0]) + scaled.shape[1] // 2
-            cy = oy + int(max_loc[1]) + scaled.shape[0] // 2
-            if best is None or max_val > best.score:
-                best = MatchResult(name=name, score=float(max_val), x=cx, y=cy)
-        return best
+        hit = match_template_array(
+            img,
+            tpl,
+            roi=roi,
+            scales=tuple(scales) if scales else None,
+            grayscale=grayscale,
+        )
+        if hit is None or hit.score < threshold:
+            return None
+        return MatchResult(
+            name=name,
+            score=hit.score,
+            x=hit.x + hit.width // 2,
+            y=hit.y + hit.height // 2,
+        )
 
     def detect_all(
         self,

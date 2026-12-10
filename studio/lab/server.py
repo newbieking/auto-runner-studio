@@ -16,8 +16,7 @@ from uuid import uuid4
 import cv2
 import numpy as np
 
-from studio.contract import validate_roi, validate_scales
-from studio.lab.projects import LabProjects, ProjectError, resolve_under
+from studio.lab.projects import LabProject, LabProjects, ProjectError, resolve_under
 from studio.lab.store import (
     asset_references,
     editor_nodes,
@@ -26,7 +25,10 @@ from studio.lab.store import (
     save_workspace,
     update_workspace,
 )
+from studio.node_types import EvalContext, Evaluation, FileTemplateSource, descriptors, node_type
 from studio.plugin import GamePlugin, load_plugin
+from studio.schema import integer
+from studio.vision import match_template_array
 
 BASE_DIR = Path(__file__).resolve().parent
 UI_DIR = BASE_DIR / "ui"
@@ -91,49 +93,68 @@ def match_image(
     if screenshot is None or template is None:
         raise ValueError("Unable to decode screenshot or template")
 
-    offset_x, offset_y = 0, 0
-    search = screenshot
-    if roi is not None:
-        x1, y1, x2, y2 = roi
-        offset_x, offset_y = max(0, x1), max(0, y1)
-        search = screenshot[offset_y:y2, offset_x:x2]
-
-    if grayscale:
-        search = cv2.cvtColor(search, cv2.COLOR_BGR2GRAY)
-        template = cv2.cvtColor(template, cv2.COLOR_BGR2GRAY)
-
-    best: dict[str, Any] | None = None
-    for scale in scales:
-        if scale <= 0:
-            continue
-        scaled = (
-            template
-            if scale == 1.0
-            else cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
-        )
-        if search.shape[0] < scaled.shape[0] or search.shape[1] < scaled.shape[1]:
-            continue
-        result = cv2.matchTemplate(search, scaled, cv2.TM_CCOEFF_NORMED)
-        _, score, _, location = cv2.minMaxLoc(result)
-        if best is None or score > best["score"]:
-            best = {
-                "score": float(score),
-                "scale": float(scale),
-                "x": int(offset_x + location[0]),
-                "y": int(offset_y + location[1]),
-                "width": int(scaled.shape[1]),
-                "height": int(scaled.shape[0]),
-            }
-
-    if best is None:
+    hit = match_template_array(
+        screenshot,
+        template,
+        roi=roi,
+        scales=tuple(float(scale) for scale in scales),
+        grayscale=grayscale,
+    )
+    if hit is None:
         raise ValueError("Template is larger than the search area at every requested scale")
 
-    best["center_x"] = best["x"] + best["width"] // 2
-    best["center_y"] = best["y"] + best["height"] // 2
-    best["image_width"] = int(screenshot.shape[1])
-    best["image_height"] = int(screenshot.shape[0])
-    best["matched"] = best["score"] >= threshold
-    return best
+    return {
+        "score": hit.score,
+        "scale": hit.scale,
+        "x": hit.x,
+        "y": hit.y,
+        "width": hit.width,
+        "height": hit.height,
+        "center_x": hit.x + hit.width // 2,
+        "center_y": hit.y + hit.height // 2,
+        "image_width": int(screenshot.shape[1]),
+        "image_height": int(screenshot.shape[0]),
+        "matched": hit.score >= threshold,
+    }
+
+
+def evaluate_condition(
+    project: LabProject,
+    node: dict[str, Any],
+    screenshot_path: Path,
+) -> tuple[Evaluation, int, int]:
+    kind = str(node.get("type", "template_match"))
+    descriptor = node_type(kind)
+    if descriptor is None:
+        raise ValueError(f"Unsupported condition type: {kind}")
+    condition = descriptor.normalize(node)
+    for spec in descriptor.fields:
+        if spec.kind == "asset" and spec.key in condition:
+            if not resolve_under(project.template_root, condition[spec.key]).is_file():
+                raise ValueError(f"Missing asset: {condition[spec.key]}")
+    image = cv2.imread(str(screenshot_path), cv2.IMREAD_COLOR)
+    if image is None:
+        raise ValueError("Unable to decode screenshot")
+    evaluation = descriptor.evaluate(
+        EvalContext(
+            image=image,
+            condition=condition,
+            templates=FileTemplateSource(project.template_root),
+        )
+    )
+    return evaluation, int(image.shape[1]), int(image.shape[0])
+
+
+def evaluation_payload(evaluation: Evaluation, width: int, height: int) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "matched": evaluation.matched,
+        "overlays": [overlay.as_dict() for overlay in evaluation.overlays],
+        "image_width": width,
+        "image_height": height,
+    }
+    if evaluation.score is not None:
+        payload["score"] = evaluation.score
+    return payload
 
 
 class LabServer(ThreadingHTTPServer):
@@ -214,6 +235,9 @@ class LabHandler(BaseHTTPRequestHandler):
                 with self.server.workspace_lock:
                     projects = self.server.projects.list()
                 self._send_json({"projects": projects})
+                return
+            if path == "/api/node-types":
+                self._send_json({"types": descriptors()})
                 return
             if path.startswith(("/api/", "/screenshots/", "/templates/")):
                 project = self._request_project(parsed.query)
@@ -304,51 +328,64 @@ class LabHandler(BaseHTTPRequestHandler):
                 self._send_json(item)
                 return
 
+            if path == "/api/templates/crop":
+                data = self._read_json()
+                screenshot = resolve_under(project.corpus_root, str(data.get("screenshot", "")))
+                try:
+                    x, y, width, height = (
+                        integer(data.get(key)) for key in ("x", "y", "width", "height")
+                    )
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("Crop x, y, width and height must be integers") from exc
+                image = cv2.imread(str(screenshot), cv2.IMREAD_COLOR)
+                if image is None:
+                    raise ValueError("Unable to decode screenshot")
+                image_height, image_width = image.shape[:2]
+                if (
+                    x < 0
+                    or y < 0
+                    or width < 4
+                    or height < 4
+                    or x + width > image_width
+                    or y + height > image_height
+                ):
+                    raise ValueError("Crop rectangle must stay inside the screenshot and be at least 4x4")
+                ok, encoded = cv2.imencode(".png", image[y:y + height, x:x + width])
+                if not ok:
+                    raise ValueError("Unable to encode cropped template")
+                with self.server.workspace_lock:
+                    project.check_paths()
+                    item = save_upload(
+                        project.template_root,
+                        f"crop_{screenshot.stem}.png",
+                        encoded.tobytes(),
+                    )
+                self._send_json(item, status=201)
+                return
+
             if path == "/api/conditions/test":
                 data = self._read_json()
                 node = data.get("node")
                 screenshots = data.get("screenshots")
                 if not isinstance(node, dict) or not isinstance(screenshots, list):
                     raise ValueError("node and screenshots are required")
-                threshold = float(node.get("threshold", 0.8))
-                if not 0.0 <= threshold <= 1.0:
-                    raise ValueError("Threshold must be between 0 and 1")
-                scales = validate_scales(node.get("scales", [1.0]))
-                roi = validate_roi(node.get("roi"))
-                template = resolve_under(project.template_root, str(node["template"]))
                 results = []
                 for screenshot_name in screenshots:
                     screenshot = resolve_under(project.corpus_root, str(screenshot_name))
-                    result = match_image(
-                        screenshot,
-                        template,
-                        threshold,
-                        bool(node.get("grayscale", False)),
-                        scales,
-                        roi,
-                    )
-                    results.append({"screenshot": screenshot_name, **result})
+                    evaluation, width, height = evaluate_condition(project, node, screenshot)
+                    results.append({
+                        "screenshot": screenshot_name,
+                        **evaluation_payload(evaluation, width, height),
+                    })
                 self._send_json({"results": results})
                 return
 
             if path == "/api/match":
                 data = self._read_json()
                 screenshot = resolve_under(project.corpus_root, str(data["screenshot"]))
-                template = resolve_under(project.template_root, str(data["template"]))
-                threshold = float(data.get("threshold", 0.8))
-                if not 0.0 <= threshold <= 1.0:
-                    raise ValueError("Threshold must be between 0 and 1")
-                scales = validate_scales(data.get("scales", [1.0]))
-                roi = validate_roi(data.get("roi"))
-                result = match_image(
-                    screenshot,
-                    template,
-                    threshold,
-                    bool(data.get("grayscale", False)),
-                    scales,
-                    roi,
-                )
-                self._send_json(result)
+                node = {key: value for key, value in data.items() if key != "screenshot"}
+                evaluation, width, height = evaluate_condition(project, node, screenshot)
+                self._send_json(evaluation_payload(evaluation, width, height))
                 return
 
             if path == "/api/workspace/validate":

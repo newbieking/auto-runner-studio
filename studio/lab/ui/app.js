@@ -5,6 +5,7 @@ const state = {
   corpus: [],
   templates: [],
   templateScales: [1.0],
+  nodeTypes: [],
   nodes: [],
   selectedId: null,
   dirty: false,
@@ -16,6 +17,9 @@ const state = {
   image: null,
   testResults: [],
   pickingInput: null,
+  mode: null,
+  drag: null,
+  pendingCrop: null,
   assetKind: "template",
   assetSearch: "",
 };
@@ -76,10 +80,42 @@ function showToast(message) {
 }
 
 async function requestJson(url, options = {}) {
-  const response = await fetch(url === "/api/projects" ? url : projectUrl(url), options);
+  const bare = url === "/api/projects" || url === "/api/node-types";
+  const response = await fetch(bare ? url : projectUrl(url), options);
   const data = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(data.error || `请求失败 (${response.status})`);
   return data;
+}
+
+function currentDescriptor() {
+  const node = selectedNode();
+  if (!node) return null;
+  return state.nodeTypes.find((type) => type.id === node.condition.type) || null;
+}
+
+function editableTypes() {
+  return state.nodeTypes.filter((type) => type.editable);
+}
+
+function defaultFieldValue(field) {
+  if (field.kind === "number_list" && field.config_default === "template_scales") {
+    return [...state.templateScales];
+  }
+  if (field.default !== null && field.default !== undefined) return field.default;
+  switch (field.kind) {
+    case "roi":
+      return null;
+    case "boolean":
+      return false;
+    case "select":
+      return field.options[0]?.value ?? "";
+    case "number":
+      return field.min ?? 0;
+    case "asset":
+      return state.templates[0]?.path || "";
+    default:
+      return "";
+  }
 }
 
 function renderNodeList() {
@@ -137,28 +173,7 @@ function renderEditor() {
         <label><span>命中后的状态标签</span><input data-node-field="state" value="${escapeHtml(node.state)}" placeholder="例如 STAGE_SELECT" /></label>
       </div>
     </div>
-    <div class="editor-section">
-      <div class="section-title"><h3>条件判断</h3><span class="pill">OpenCV 模板匹配</span></div>
-      <div class="control-grid">
-        <label><span>条件 ID（引用键，不随显示名称变化）</span><input value="${escapeHtml(condition.name)}" readonly /></label>
-        <label data-paste-kind="template">
-          <span>模板图片</span>
-          <span class="inline-control">
-            <select data-condition-field="template">${templateOptions(condition.template)}</select>
-            <button class="secondary-button" type="button" data-action="upload-template">上传</button>
-          </span>
-          <span class="upload-hint">Ctrl+V 粘贴图片作为模板</span>
-        </label>
-        <label><span>匹配阈值</span><input type="number" min="0" max="1" step="0.01" data-condition-field="threshold" value="${condition.threshold}" /></label>
-        <label><span>缩放比例（逗号分隔）</span><input data-condition-field="scales" value="${escapeHtml(condition.scales.join(", "))}" /></label>
-        <label><span>ROI（x1, y1, x2, y2）</span><input data-condition-field="roi" value="${escapeHtml((condition.roi || []).join(", "))}" placeholder="留空表示整张画面" /></label>
-        <label><span>坐标空间</span><select data-condition-field="space">${["ref", "layout", "screen"].map((space) => `<option value="${space}" ${condition.space === space ? "selected" : ""}>${space}</option>`).join("")}</select></label>
-        <label class="checkbox-field"><input type="checkbox" data-condition-field="grayscale" ${condition.grayscale ? "checked" : ""} /><span>灰度处理</span></label>
-      </div>
-      <div class="template-preview">
-        ${condition.template ? `<img src="${imageUrl("template", condition.template)}" alt="当前模板预览" /><span>${escapeHtml(assetName(condition.template))}</span>` : "<span>尚未选择模板图片</span>"}
-      </div>
-    </div>
+    ${renderConditionFields(node)}
     <div class="editor-section">
       <div class="section-title"><h3>测试画面</h3><span class="pill">${tests.length} 张</span></div>
       <p class="section-help">为节点关联一张或多张页面截图，并指定每张画面应该命中还是不命中。</p>
@@ -188,7 +203,13 @@ function renderEditor() {
     </div>
     <div class="preview-section">
       <div class="section-title"><h3>画面预览</h3><span class="muted">点击测试画面切换</span></div>
-      <div class="canvas-wrap"><canvas id="previewCanvas" aria-label="测试画面与模板匹配框预览"></canvas></div>
+      <div class="canvas-wrap">
+        <div class="canvas-stack">
+          <canvas id="previewCanvas" aria-label="测试画面与匹配结果预览"></canvas>
+          <canvas id="overlayCanvas" aria-label="ROI 与框选覆盖层"></canvas>
+        </div>
+      </div>
+      ${state.pendingCrop ? `<div class="crop-confirm"><span>框选区域 ${state.pendingCrop.width} × ${state.pendingCrop.height}</span><button class="primary-button" type="button" data-action="confirm-crop">保存为模板</button><button class="secondary-button" type="button" data-action="cancel-crop">取消</button></div>` : ""}
       <div id="matchResult" class="result-strip">${renderMatchResult()}</div>
     </div>
     <input id="templateUploadInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
@@ -197,18 +218,87 @@ function renderEditor() {
   if (state.image) drawPreview();
 }
 
+function renderConditionFields(node) {
+  const descriptor = currentDescriptor();
+  if (!descriptor) {
+    return `<div class="editor-section"><p class="section-help">未知或未注册的节点类型：${escapeHtml(node.condition.type)}</p></div>`;
+  }
+  const assetField = descriptor.fields.find((field) => field.kind === "asset");
+  return `
+    <div class="editor-section">
+      <div class="section-title"><h3>条件判断</h3><span class="pill">${escapeHtml(descriptor.label)}</span></div>
+      <div class="control-grid">
+        <label><span>条件 ID（引用键，不随显示名称变化）</span><input value="${escapeHtml(node.condition.name)}" readonly /></label>
+        ${descriptor.fields.map((field) => renderField(field, node)).join("")}
+      </div>
+      ${descriptor.description ? `<p class="section-help">${escapeHtml(descriptor.description)}</p>` : ""}
+      ${assetField && node.condition[assetField.key] ? `<div class="template-preview"><img src="${imageUrl("template", node.condition[assetField.key])}" alt="当前模板预览" /><span>${escapeHtml(assetName(node.condition[assetField.key]))}</span></div>` : ""}
+    </div>`;
+}
+
+function renderField(field, node) {
+  const value = node.condition[field.key];
+  const key = escapeHtml(field.key);
+  if (field.kind === "asset") {
+    return `<label data-paste-kind="template">
+      <span>${escapeHtml(field.label)}</span>
+      <span class="inline-control">
+        <select data-condition-field="${key}">${templateOptions(value)}</select>
+        <button class="secondary-button" type="button" data-action="upload-template">上传</button>
+        <button class="secondary-button" type="button" data-action="crop-template" ${state.previewPath ? "" : "disabled"}>框选</button>
+      </span>
+      <span class="upload-hint">Ctrl+V 粘贴图片作为模板${field.help ? `；${escapeHtml(field.help)}` : ""}</span>
+    </label>`;
+  }
+  if (field.kind === "boolean") {
+    return `<label class="checkbox-field"><input type="checkbox" data-condition-field="${key}" ${value ? "checked" : ""} /><span>${escapeHtml(field.label)}</span></label>`;
+  }
+  if (field.kind === "select") {
+    return `<label><span>${escapeHtml(field.label)}</span><select data-condition-field="${key}">${field.options.map((option) => `<option value="${escapeHtml(option.value)}" ${option.value === value ? "selected" : ""}>${escapeHtml(option.label)}</option>`).join("")}</select></label>`;
+  }
+  if (field.kind === "roi") {
+    const roi = Array.isArray(value) ? value : [];
+    const canDraw = Boolean(state.previewPath) && Boolean(state.image);
+    return `<label>
+      <span>${escapeHtml(field.label)}</span>
+      <span class="inline-control">
+        <input data-condition-field="${key}" value="${escapeHtml(roi.join(", "))}" placeholder="留空表示整张画面" />
+        <button class="secondary-button" type="button" data-action="draw-roi" ${canDraw ? "" : "disabled"}>框选</button>
+        <button class="secondary-button" type="button" data-action="clear-roi" ${roi.length ? "" : "disabled"}>清除</button>
+      </span>
+      <span class="upload-hint">在画面预览上拖拽框选；Esc 取消${field.help ? `；${escapeHtml(field.help)}` : ""}</span>
+    </label>`;
+  }
+  if (field.kind === "number") {
+    const attrs = [
+      field.min !== null && field.min !== undefined ? `min="${field.min}"` : "",
+      field.max !== null && field.max !== undefined ? `max="${field.max}"` : "",
+      field.step ? `step="${field.step}"` : "",
+    ].filter(Boolean).join(" ");
+    return `<label><span>${escapeHtml(field.label)}</span><input type="number" ${attrs} data-condition-field="${key}" value="${value ?? ""}" /></label>`;
+  }
+  if (field.kind === "number_list") {
+    return `<label><span>${escapeHtml(field.label)}</span><input data-condition-field="${key}" value="${escapeHtml((value || []).join(", "))}" /></label>`;
+  }
+  return `<label><span>${escapeHtml(field.label)}</span><input data-condition-field="${key}" value="${escapeHtml(value ?? "")}" /></label>`;
+}
+
 function renderTestResults() {
   if (!state.testResults.length) return '<p class="validation-empty">调整参数后运行测试，逐张对比实际结果与预期。</p>';
   const passed = state.testResults.filter((item) => item.matched === item.expected_match).length;
   return `<p class="test-summary ${passed === state.testResults.length ? "hit" : "miss"}">${passed} / ${state.testResults.length} 符合预期</p>${state.testResults.map((item) => `
-    <div class="node-test-row"><span title="${escapeHtml(item.screenshot)}">${escapeHtml(assetName(item.screenshot))}</span><span class="${item.matched === item.expected_match ? "node-test-pass" : "node-test-fail"}">${item.score.toFixed(4)} · ${item.matched ? "命中" : "未命中"}</span></div>
+    <div class="node-test-row"><span title="${escapeHtml(item.screenshot)}">${escapeHtml(assetName(item.screenshot))}</span><span class="${item.matched === item.expected_match ? "node-test-pass" : "node-test-fail"}">${typeof item.score === "number" ? item.score.toFixed(4) : "—"} · ${item.matched ? "命中" : "未命中"}</span></div>
   `).join("")}`;
 }
 
 function renderMatchResult() {
   const result = state.preview;
   if (!result) return '<div><span>分数</span><strong>—</strong></div><div><span>结果</span><strong>—</strong></div><div><span>匹配中心</span><strong>—</strong></div><div><span>匹配尺寸</span><strong>—</strong></div>';
-  return `<div><span>分数</span><strong>${result.score.toFixed(4)}</strong></div><div><span>结果</span><strong class="${result.matched ? "hit" : "miss"}">${result.matched ? "命中" : "未命中"}</strong></div><div><span>匹配中心</span><strong>${result.center_x}, ${result.center_y}</strong></div><div><span>匹配尺寸</span><strong>${result.width} × ${result.height}</strong></div>`;
+  const score = typeof result.score === "number" ? result.score.toFixed(4) : "—";
+  const box = (result.overlays || []).find((item) => item.label === "match") || null;
+  const center = box ? `${box.x + Math.floor(box.width / 2)}, ${box.y + Math.floor(box.height / 2)}` : "—";
+  const size = box ? `${box.width} × ${box.height}` : "—";
+  return `<div><span>分数</span><strong>${score}</strong></div><div><span>结果</span><strong class="${result.matched ? "hit" : "miss"}">${result.matched ? "命中" : "未命中"}</strong></div><div><span>匹配中心</span><strong>${center}</strong></div><div><span>匹配尺寸</span><strong>${size}</strong></div>`;
 }
 
 function renderInputs() {
@@ -273,29 +363,34 @@ function selectNode(id) {
   state.image = null;
   state.testResults = [];
   state.pickingInput = null;
+  state.mode = null;
+  state.drag = null;
+  state.pendingCrop = null;
   renderAll();
 }
 
-function addNode() {
-  const id = `node_${Date.now().toString(36)}`;
+function defaultConditionFor(type) {
   let suffix = state.nodes.length + 1;
   while (state.nodes.some((node) => node.condition.name === `new_match_${suffix}`)) suffix += 1;
+  const condition = { name: `new_match_${suffix}`, type: type.id };
+  for (const field of type.fields) condition[field.key] = defaultFieldValue(field);
+  condition.test_screenshots = [];
+  return condition;
+}
+
+function addNode() {
+  const types = editableTypes();
+  const selected = $("#newNodeType")?.value;
+  const type = state.nodeTypes.find((item) => item.id === selected) || types[0];
+  if (!type) return showToast("没有可用的节点类型");
+  const suffix = state.nodes.length + 1;
+  const id = `node_${Date.now().toString(36)}`;
   state.nodes.push({
     id,
     name: `新匹配节点 ${suffix}`,
     enabled: true,
     state: "",
-    condition: {
-      name: `new_match_${suffix}`,
-      type: "template_match",
-      template: state.templates[0]?.path || "",
-      threshold: 0.85,
-      grayscale: false,
-      scales: [1.0],
-      roi: null,
-      space: "ref",
-      test_screenshots: [],
-    },
+    condition: defaultConditionFor(type),
     input_nodes: [],
   });
   markDirty();
@@ -367,17 +462,125 @@ async function selectPreview(path) {
 
 function drawPreview() {
   const canvas = $("#previewCanvas");
+  const overlay = $("#overlayCanvas");
   if (!canvas || !state.image) return;
   canvas.width = state.image.naturalWidth;
   canvas.height = state.image.naturalHeight;
   const context = canvas.getContext("2d");
   context.drawImage(state.image, 0, 0);
-  if (state.preview) {
-    const result = state.preview;
-    context.strokeStyle = result.matched ? "#17b89a" : "#ef5b5b";
-    context.lineWidth = Math.max(3, canvas.width / 400);
-    context.strokeRect(result.x, result.y, result.width, result.height);
+  for (const item of state.preview?.overlays || []) drawOverlayBox(context, item);
+  if (!overlay) return;
+  overlay.width = canvas.width;
+  overlay.height = canvas.height;
+  const overlayContext = overlay.getContext("2d");
+  overlayContext.clearRect(0, 0, overlay.width, overlay.height);
+  const draft = state.drag ? normalizedDrag() : state.pendingCrop;
+  if (draft) {
+    drawOverlayBox(overlayContext, { kind: "rect", ...draft, state: state.pendingCrop ? "crop" : "draft" });
   }
+}
+
+function normalizedDrag() {
+  if (!state.drag) return null;
+  const { start, current } = state.drag;
+  return {
+    x: Math.min(start.x, current.x),
+    y: Math.min(start.y, current.y),
+    width: Math.abs(current.x - start.x),
+    height: Math.abs(current.y - start.y),
+  };
+}
+
+function clampRect(rect) {
+  const width = state.image?.naturalWidth || rect.x + rect.width;
+  const height = state.image?.naturalHeight || rect.y + rect.height;
+  const x = Math.max(0, Math.min(rect.x, width - 1));
+  const y = Math.max(0, Math.min(rect.y, height - 1));
+  return {
+    x,
+    y,
+    width: Math.max(0, Math.min(rect.width, width - x)),
+    height: Math.max(0, Math.min(rect.height, height - y)),
+  };
+}
+
+function drawOverlayBox(context, item) {
+  if (!context || item.kind !== "rect") return;
+  const colors = { hit: "#17b89a", miss: "#ef5b5b", roi: "#3b82c4", draft: "#d18a1f", crop: "#d18a1f" };
+  const dashed = item.state === "roi" || item.state === "draft" || item.state === "crop";
+  context.save();
+  context.strokeStyle = colors[item.state] || "#3b82c4";
+  context.lineWidth = Math.max(2, (context.canvas.width || 1) / 500);
+  context.setLineDash(dashed ? [8, 6] : []);
+  context.strokeRect(item.x, item.y, item.width, item.height);
+  if (item.label) {
+    context.setLineDash([]);
+    context.fillStyle = colors[item.state] || "#3b82c4";
+    context.font = `${Math.max(12, Math.round((context.canvas.width || 1) / 90))}px sans-serif`;
+    context.fillText(item.label, item.x + 4, Math.max(14, item.y - 6));
+  }
+  context.restore();
+}
+
+function canvasPoint(event, canvas) {
+  const rect = canvas.getBoundingClientRect();
+  return {
+    x: Math.round((event.clientX - rect.left) * canvas.width / rect.width),
+    y: Math.round((event.clientY - rect.top) * canvas.height / rect.height),
+  };
+}
+
+function finishDrag() {
+  const rect = normalizedDrag();
+  const mode = state.mode;
+  state.drag = null;
+  state.mode = null;
+  if (!rect || rect.width < 4 || rect.height < 4) {
+    drawPreview();
+    return;
+  }
+  if (mode === "roi") {
+    commitRoi(clampRect(rect));
+  } else if (mode === "crop") {
+    state.pendingCrop = clampRect(rect);
+    renderEditor();
+  } else {
+    drawPreview();
+  }
+}
+
+async function commitRoi(rect) {
+  const node = selectedNode();
+  if (!node || node.readonly) return;
+  node.condition.roi = [rect.x, rect.y, rect.x + rect.width, rect.y + rect.height];
+  markDirty();
+  renderEditor();
+  if (state.previewPath) {
+    try { await selectPreview(state.previewPath); } catch (error) { showToast(error.message); }
+  }
+}
+
+async function confirmCrop() {
+  const node = selectedNode();
+  const rect = state.pendingCrop;
+  if (!node || node.readonly || !rect || !state.previewPath) return;
+  const item = await requestJson("/api/templates/crop", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ screenshot: state.previewPath, ...rect }),
+  });
+  state.pendingCrop = null;
+  state.templates.push(item);
+  state.templates.sort((a, b) => a.path.localeCompare(b.path));
+  const assetField = currentDescriptor()?.fields.find((field) => field.kind === "asset");
+  if (assetField) node.condition[assetField.key] = item.path;
+  markDirty();
+  renderAll();
+  if (state.previewPath) {
+    try { await selectPreview(state.previewPath); } catch (error) { showToast(error.message); }
+  }
+  if (elements.assetDialog.open) renderAssets();
+  showToast("已保存为模板");
 }
 
 async function testNode() {
@@ -428,10 +631,17 @@ async function exportConfig() {
 }
 
 function usageCount(kind, path) {
-  return state.nodes.reduce((count, node) => {
-    if (kind === "template") return count + Number(node.condition.template === path);
-    return count + Number(node.condition.test_screenshots.some((item) => item.screenshot === path));
-  }, 0);
+  if (kind === "template") {
+    return state.nodes.reduce((count, node) => {
+      const descriptor = state.nodeTypes.find((type) => type.id === node.condition.type);
+      const field = descriptor?.fields.find((item) => item.kind === "asset");
+      return count + Number(Boolean(field) && node.condition[field.key] === path);
+    }, 0);
+  }
+  return state.nodes.reduce(
+    (count, node) => count + Number((node.condition.test_screenshots || []).some((item) => item.screenshot === path)),
+    0,
+  );
 }
 
 function renderAssets() {
@@ -480,25 +690,27 @@ function handleEditorChange(event) {
     if (field === "name") renderNodeList();
   } else if (target.matches("[data-condition-field]")) {
     const field = target.dataset.conditionField;
-    if (field === "template") {
-      node.condition.template = target.value;
+    const spec = currentDescriptor()?.fields.find((item) => item.key === field);
+    if (!spec) return;
+    if (spec.kind === "asset") {
+      node.condition[field] = target.value;
       state.preview = null;
       state.testResults = [];
       renderEditor();
       if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
-    } else if (field === "grayscale") {
-      node.condition.grayscale = target.checked;
+    } else if (spec.kind === "boolean") {
+      node.condition[field] = target.checked;
       state.testResults = [];
       if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
-    } else if (field === "scales") {
-      node.condition.scales = target.value.split(",").map((value) => Number(value.trim())).filter(Number.isFinite);
+    } else if (spec.kind === "number_list") {
+      node.condition[field] = target.value.split(",").map((value) => Number(value.trim())).filter(Number.isFinite);
       refreshPreview = event.type === "change";
-    } else if (field === "roi") {
+    } else if (spec.kind === "roi") {
       const values = target.value.split(",").map((value) => Number(value.trim()));
-      node.condition.roi = values.length === 4 && values.every(Number.isFinite) ? values : null;
+      node.condition[field] = values.length === 4 && values.every(Number.isFinite) ? values : null;
       refreshPreview = event.type === "change";
-    } else if (field === "threshold") {
-      node.condition.threshold = Number(target.value);
+    } else if (spec.kind === "number") {
+      node.condition[field] = Number(target.value);
       refreshPreview = event.type === "change";
     } else {
       node.condition[field] = target.value;
@@ -596,7 +808,26 @@ async function handleAction(button) {
   } else if (action === "pick-point" && node) {
     if (!state.image) return showToast("请先选择一张测试画面");
     state.pickingInput = Number(button.dataset.index);
+    state.mode = "pick-point";
     renderInputs();
+  } else if (action === "draw-roi" && node) {
+    if (!state.image) return showToast("请先选择一张测试画面");
+    state.mode = "roi";
+    showToast("在画面上拖拽框选 ROI，Esc 取消");
+  } else if (action === "clear-roi" && node) {
+    node.condition.roi = null;
+    markDirty();
+    renderEditor();
+    if (state.previewPath) selectPreview(state.previewPath).catch((error) => showToast(error.message));
+  } else if (action === "crop-template") {
+    if (!state.image || !state.previewPath) return showToast("请先选择一张测试画面");
+    state.mode = "crop";
+    showToast("在画面上拖拽框选模板区域，Esc 取消");
+  } else if (action === "confirm-crop") {
+    await confirmCrop();
+  } else if (action === "cancel-crop") {
+    state.pendingCrop = null;
+    renderEditor();
   }
 }
 
@@ -670,18 +901,47 @@ function bindEvents() {
     try { await uploadImage("template", file); } catch (error) { showToast(error.message); }
   });
   elements.editorPanel.addEventListener("click", (event) => {
-    if (!event.target.closest("#previewCanvas") || state.pickingInput === null) return;
+    const canvas = event.target.closest("#overlayCanvas, #previewCanvas");
+    if (!canvas || state.pickingInput === null || !state.image) return;
     const node = selectedNode();
     const item = node?.input_nodes[state.pickingInput];
-    const canvas = event.target.closest("#previewCanvas");
-    if (!item || !canvas || !state.image) return;
-    const rect = canvas.getBoundingClientRect();
-    item.x = Math.round((event.clientX - rect.left) * canvas.width / rect.width);
-    item.y = Math.round((event.clientY - rect.top) * canvas.height / rect.height);
+    if (!item) return;
+    const point = canvasPoint(event, canvas);
+    item.x = point.x;
+    item.y = point.y;
     state.pickingInput = null;
+    state.mode = null;
     markDirty();
     renderInputs();
     showToast(`已取点 (${item.x}, ${item.y})`);
+  });
+  elements.editorPanel.addEventListener("mousedown", (event) => {
+    if (state.mode !== "roi" && state.mode !== "crop") return;
+    const canvas = event.target.closest("#overlayCanvas, #previewCanvas");
+    if (!canvas || !state.image) return;
+    event.preventDefault();
+    const point = canvasPoint(event, canvas);
+    state.drag = { start: point, current: point };
+    drawPreview();
+  });
+  document.addEventListener("mousemove", (event) => {
+    if (!state.drag) return;
+    const canvas = $("#overlayCanvas") || $("#previewCanvas");
+    if (!canvas) return;
+    state.drag.current = canvasPoint(event, canvas);
+    drawPreview();
+  });
+  document.addEventListener("mouseup", () => {
+    if (state.drag) finishDrag();
+  });
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (!state.drag && !state.pendingCrop && !state.mode && state.pickingInput === null) return;
+    state.drag = null;
+    state.pendingCrop = null;
+    state.mode = null;
+    state.pickingInput = null;
+    renderEditor();
   });
   $("#addNode").addEventListener("click", addNode);
   elements.save.addEventListener("click", () => saveWorkspace().catch((error) => showToast(error.message)));
@@ -745,9 +1005,24 @@ async function createProject(event) {
   }
 }
 
+function renderNodeTypePicker() {
+  const select = $("#newNodeType");
+  if (!select) return;
+  const types = editableTypes();
+  select.innerHTML = types
+    .map((type) => `<option value="${escapeHtml(type.id)}">${escapeHtml(type.label)}</option>`)
+    .join("");
+  select.hidden = types.length <= 1;
+}
+
 async function bootstrap() {
   try {
-    const { projects } = await requestJson("/api/projects");
+    const [{ projects }, nodeTypes] = await Promise.all([
+      requestJson("/api/projects"),
+      requestJson("/api/node-types"),
+    ]);
+    state.nodeTypes = nodeTypes.types;
+    renderNodeTypePicker();
     $("#projectList").innerHTML = projects.length ? projects.map((project) => `
       <button class="panel project-card" type="button" data-project-id="${escapeHtml(project.id)}">
         <strong>${escapeHtml(project.name)}</strong>

@@ -300,6 +300,102 @@ class WorkspaceApiTests(unittest.TestCase):
         self.assertEqual(self.project_draft(project)["nodes"], [])
         self.assertEqual(len(self.request("/api/projects")[1]["projects"]), 1)
 
+    def test_node_types_describe_editable_and_runtime_only_types(self):
+        status, data = self.request("/api/node-types")
+        self.assertEqual(status, 200)
+        types = {item["id"]: item for item in data["types"]}
+        self.assertTrue(types["template_match"]["editable"])
+        self.assertTrue(types["white_badge"]["editable"])
+        self.assertFalse(types["transition"]["editable"])
+        fields = {field["key"]: field for field in types["white_badge"]["fields"]}
+        self.assertEqual(fields["roi"]["kind"], "roi")
+        self.assertEqual(fields["min_ratio"]["kind"], "number")
+
+    def test_white_badge_nodes_are_editable_testable_and_exportable(self):
+        project = self.create_project("Badge")
+        directory = self.project_path(project)
+        image = np.zeros((40, 40, 3), dtype=np.uint8)
+        image[10:30, 10:30] = 255
+        ok, encoded = cv2.imencode(".png", image)
+        self.assertTrue(ok)
+        (directory / "screenshots" / "badge.png").write_bytes(encoded.tobytes())
+        node = {
+            "id": "node_badge",
+            "name": "角标",
+            "enabled": True,
+            "state": "BADGE",
+            "condition": {
+                "name": "badge_on",
+                "type": "white_badge",
+                "roi": [10, 10, 30, 30],
+                "min_ratio": 0.5,
+                "space": "screen",
+                "test_screenshots": [],
+            },
+            "input_nodes": [],
+        }
+        draft = self.project_draft(project)
+        status, saved = self.request("/api/workspace", {"nodes": [node], "revision": draft["revision"]}, project=project)
+        self.assertEqual(status, 200, saved)
+        status, data = self.request(
+            "/api/conditions/test",
+            {"node": node["condition"], "screenshots": ["badge.png"]},
+            project=project,
+        )
+        self.assertEqual(status, 200, data)
+        self.assertTrue(data["results"][0]["matched"])
+        self.assertEqual(data["results"][0]["overlays"][0]["state"], "roi")
+        status, match = self.request(
+            "/api/match",
+            {"screenshot": "badge.png", "type": "white_badge", "roi": [10, 10, 30, 30], "min_ratio": 0.5},
+            project=project,
+        )
+        self.assertEqual(status, 200, match)
+        self.assertTrue(match["matched"])
+        exported = self.request("/api/export", project=project)[1]["document"]
+        self.assertEqual(exported["condition_nodes"]["badge_on"]["type"], "white_badge")
+
+    def test_match_rejects_unknown_condition_types(self):
+        project = self.configured_project()
+        status, data = self.request("/api/match", {"screenshot": "missing.png", "type": "future_detector"}, project=project)
+        self.assertEqual(status, 400)
+        self.assertIn("Unsupported condition type", data["error"])
+
+    def test_crop_template_from_screenshot_is_project_scoped(self):
+        project = self.configured_project()
+        directory = self.project_path(project)
+        image = np.zeros((60, 80, 3), dtype=np.uint8)
+        ok, encoded = cv2.imencode(".png", image)
+        self.assertTrue(ok)
+        (directory / "screenshots" / "shot.png").write_bytes(encoded.tobytes())
+        status, item = self.request(
+            "/api/templates/crop",
+            {"screenshot": "shot.png", "x": 5, "y": 6, "width": 20, "height": 10},
+            project=project,
+        )
+        self.assertEqual(status, 201, item)
+        saved = directory / "templates" / item["path"]
+        self.assertTrue(saved.is_file())
+        self.assertEqual(cv2.imread(str(saved)).shape[:2], (10, 20))
+        bad_requests = (
+            {"screenshot": "shot.png", "x": 70, "y": 0, "width": 20, "height": 10},
+            {"screenshot": "shot.png", "x": 0, "y": 0, "width": 2, "height": 2},
+            {"screenshot": "../production.json", "x": 0, "y": 0, "width": 10, "height": 10},
+            {"screenshot": "shot.png", "x": 0, "y": 0, "width": "wide", "height": 10},
+        )
+        for body in bad_requests:
+            with self.subTest(body=body):
+                self.assertEqual(self.request("/api/templates/crop", body, project=project)[0], 400)
+        other = self.create_project("Other")
+        self.assertEqual(
+            self.request(
+                "/api/templates/crop",
+                {"screenshot": "shot.png", "x": 0, "y": 0, "width": 10, "height": 10},
+                project=other,
+            )[0],
+            400,
+        )
+
     def test_projects_survive_server_restart(self):
         project = self.create_project("Persistent project")
         with LabServer(("127.0.0.1", 0), data_root=self.projects_root) as restarted:

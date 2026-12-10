@@ -17,6 +17,7 @@ QUICK_TESTS = (
     "test_contract.NodeContractTests",
     "test_lab.WebLabTests",
     "test_lab.WorkspaceApiTests",
+    "test_node_types.NodeTypeRegistryTests",
     "test_platform.PluginLoading",
     "test_platform.EngineDispatch",
     "test_platform.Coordinates",

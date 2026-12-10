@@ -5,113 +5,23 @@ from __future__ import annotations
 from copy import deepcopy
 import hashlib
 import json
-import math
-import re
 from typing import Any, Iterable
 
+from studio.node_types import node_type
+from studio.schema import finite_number, identifier, integer
+
 VERSION = 3
-ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{1,160}$")
-CONDITION_FIELDS = {
-    "template_match": {"type", "enabled", "template", "threshold", "grayscale", "scales", "roi", "space", "frame", "test_screenshots", "label", "editor_id"},
-    "white_badge": {"type", "enabled", "roi", "min_ratio", "space", "frame", "test_screenshots", "label", "editor_id"},
-    "transition": {"type", "enabled", "test_screenshots", "label", "editor_id"},
-}
 RULE_FIELDS = {"id", "name", "enabled", "state", "condition", "when_all", "when_any", "input_nodes"}
 INPUT_FIELDS = {"name", "action", "enabled", "wait_sec", "space", "position", "x", "y", "x2", "y2", "end_position"}
-
-
-def identifier(value: Any) -> str:
-    if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
-        raise ValueError("IDs must use letters, numbers, underscores, or hyphens")
-    return value
-
-
-def finite_number(value: Any) -> float:
-    if isinstance(value, bool):
-        raise ValueError("Expected a finite number")
-    result = float(value)
-    if not math.isfinite(result):
-        raise ValueError("Expected a finite number")
-    return result
-
-
-def integer(value: Any) -> int:
-    result = finite_number(value)
-    if not result.is_integer():
-        raise ValueError("Coordinates must be integers")
-    return int(result)
-
-
-def validate_roi(roi: Any) -> list[int] | None:
-    if roi is None or roi == "":
-        return None
-    if not isinstance(roi, list) or len(roi) != 4:
-        raise ValueError("ROI must contain four integers")
-    values = [integer(value) for value in roi]
-    if values[0] < 0 or values[1] < 0 or values[2] <= values[0] or values[3] <= values[1]:
-        raise ValueError("ROI must be x1, y1, x2, y2 with positive width and height")
-    return values
-
-
-def validate_scales(scales: Any) -> list[float]:
-    if isinstance(scales, str):
-        scales = [value.strip() for value in scales.split(",") if value.strip()]
-    if not isinstance(scales, list) or not scales:
-        raise ValueError("At least one positive scale is required")
-    values = [finite_number(value) for value in scales]
-    if any(value <= 0 for value in values):
-        raise ValueError("Scales must be positive")
-    return values
-
-
-def image_path(value: Any) -> str:
-    if not isinstance(value, str) or not value or "\\" in value or ":" in value:
-        raise ValueError("Image paths must be relative asset paths")
-    if value.startswith("/") or any(part in ("", ".", "..") for part in value.split("/")):
-        raise ValueError("Image paths must stay inside the asset directory")
-    return value
 
 
 def validate_condition(value: Any) -> dict[str, Any]:
     if not isinstance(value, dict):
         raise ValueError("Condition must be an object")
-    result = deepcopy(value)
-    kind = result.get("type", "template_match")
-    if kind not in CONDITION_FIELDS:
-        return result
-    if "enabled" in result and not isinstance(result["enabled"], bool):
-        raise ValueError("enabled must be boolean")
-    if "space" in result and result["space"] not in ("ref", "layout", "screen"):
-        raise ValueError("Coordinate space must be ref, layout, or screen")
-    if "roi" in result:
-        result["roi"] = validate_roi(result["roi"])
-    if kind == "template_match":
-        result["template"] = image_path(result.get("template"))
-        if not result["template"].lower().endswith(".png"):
-            result["template"] += ".png"
-        if "threshold" in result:
-            result["threshold"] = finite_number(result["threshold"])
-            if not 0 <= result["threshold"] <= 1:
-                raise ValueError("Threshold must be between 0 and 1")
-        if "scales" in result:
-            result["scales"] = validate_scales(result["scales"])
-        if "grayscale" in result and not isinstance(result["grayscale"], bool):
-            raise ValueError("grayscale must be boolean")
-    if kind == "white_badge":
-        if result.get("roi") is None:
-            raise ValueError("white_badge requires an ROI")
-        if "min_ratio" in result:
-            result["min_ratio"] = finite_number(result["min_ratio"])
-            if not 0 <= result["min_ratio"] <= 1:
-                raise ValueError("min_ratio must be between 0 and 1")
-    tests = result.get("test_screenshots", [])
-    if not isinstance(tests, list):
-        raise ValueError("test_screenshots must be a list")
-    for item in tests:
-        if not isinstance(item, dict) or not isinstance(item.get("expected_match", True), bool):
-            raise ValueError("Each test needs a screenshot and boolean expectation")
-        image_path(item.get("screenshot"))
-    return result
+    descriptor = node_type(str(value.get("type", "template_match")))
+    if descriptor is None:
+        return deepcopy(value)
+    return descriptor.normalize(value)
 
 
 def validate_input(value: Any) -> dict[str, Any]:
@@ -151,10 +61,11 @@ def references(rule: dict[str, Any]) -> list[str]:
 
 
 def condition_issue(condition: dict[str, Any]) -> str | None:
-    kind = condition.get("type", "template_match")
-    if kind not in CONDITION_FIELDS:
+    kind = str(condition.get("type", "template_match"))
+    descriptor = node_type(kind)
+    if descriptor is None:
         return f"Unsupported condition type: {kind}"
-    extra = set(condition) - CONDITION_FIELDS[kind]
+    extra = set(condition) - descriptor.allowed_fields
     return f"Unsupported condition fields: {', '.join(sorted(extra))}" if extra else None
 
 
@@ -240,7 +151,8 @@ def migrate_config(config: dict[str, Any], *, rule_keys: Iterable[str] = ()) -> 
     base = deepcopy(config)
     conditions = base.pop("condition_nodes", {})
     for name, condition in conditions.items():
-        if condition.get("type", "template_match") == "template_match":
+        descriptor = node_type(str(condition.get("type", "template_match")))
+        if descriptor is not None and descriptor.implied_template:
             condition.setdefault("template", name)
     rules = base.pop("automation_nodes", [])
     for index, rule in enumerate(rules):
@@ -250,6 +162,11 @@ def migrate_config(config: dict[str, Any], *, rule_keys: Iterable[str] = ()) -> 
         {"version": VERSION, "config": base, "condition_nodes": conditions, "automation_nodes": rules},
         rule_keys=rule_keys,
     )
+
+
+def _provides_match_position(condition: dict[str, Any]) -> bool:
+    descriptor = node_type(str(condition.get("type", "template_match")))
+    return bool(descriptor is not None and descriptor.provides_match_position)
 
 
 def compile_document(document: dict[str, Any], *, rule_keys: Iterable[str] = ()) -> dict[str, Any]:
@@ -262,7 +179,7 @@ def compile_document(document: dict[str, Any], *, rule_keys: Iterable[str] = ())
         problem = rule_issue(rule)
         if problem:
             raise ValueError(f"Cannot publish node {rule['id']}: {problem}")
-        matches = any(document["condition_nodes"][name].get("type", "template_match") == "template_match" for name in references(rule))
+        matches = any(_provides_match_position(document["condition_nodes"][name]) for name in references(rule))
         for item in rule["input_nodes"]:
             if item.get("enabled", True) and item.get("action", "click") in ("click", "drag") and item.get("position", "match") == "match" and not matches:
                 raise ValueError(f"Node {rule['id']} requires a template position")

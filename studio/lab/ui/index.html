@@ -46,7 +46,10 @@
       <aside class="panel node-panel" aria-label="匹配节点列表">
         <div class="panel-heading">
           <div><h2>匹配节点</h2><p id="nodeCount" class="muted">加载中…</p></div>
-          <button id="addNode" class="primary-button" type="button">新增</button>
+          <div class="node-add">
+            <select id="newNodeType" aria-label="新节点类型" hidden></select>
+            <button id="addNode" class="primary-button" type="button">新增</button>
+          </div>
         </div>
         <label class="search-field">
           <span>筛选节点</span>

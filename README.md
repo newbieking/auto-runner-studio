@@ -21,6 +21,8 @@
 | 路径 | 用途 |
 | --- | --- |
 | `studio/contract.py` | Lab 与运行时共享的 v3 契约、校验、迁移与编译 |
+| `studio/node_types.py` | 条件节点类型注册表：字段描述、归一化、评估与预览覆盖层 |
+| `studio/schema.py` | 契约与节点注册表共用的原语校验 |
 | `studio/conditions.py` | 条件节点评估，输出 `ConditionSnapshot` |
 | `studio/engine.py` | 只消费条件快照，执行中断、状态规则与自动化节点 |
 | `studio/automation.py` | 把声明式匹配节点解析为有序输入序列 |
@@ -140,6 +142,16 @@ uv run auto-runner-lab [--data-dir <项目数据根目录>] [--port 8765] [--plu
 | `production.json` | 生产配置（导出目标） |
 | `project.json` | 项目元数据（名称等） |
 | `.history/` | 保存时的草稿与生产配置快照 |
+
+**节点类型**：条件节点由 `studio/node_types.py` 注册表驱动，工作台通过 `/api/node-types` 动态渲染表单。
+
+| 类型 | 可编辑 | 说明 |
+| --- | --- | --- |
+| `template_match` | 是 | OpenCV 模板匹配：模板、阈值、尺度、ROI、灰度 |
+| `white_badge` | 是 | ROI 内白色像素占比，用于半透明按钮状态 |
+| `transition` | 否 | 整帧过渡帧判断，仅运行时使用 |
+
+新增类型只需改注册表并补测试：契约校验、运行时分发、工作台表单、预览覆盖层、匹配测试接口与导出都按描述符工作，不需要按类型名改代码。画布支持在截图预览上拖拽框选 ROI，以及框选区域直接生成模板（保存到项目 `templates/uploads/`）；预览框选结果由节点评估返回的通用覆盖层（rect/point）渲染。
 
 启动时校验端口与插件，失败直接退出；端口无法监听时报错退出。启动后终端打印实际监听地址与项目数据目录。按 `Ctrl+C` 退出。
 
