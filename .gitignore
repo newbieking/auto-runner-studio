@@ -1,9 +1,37 @@
+# Python bytecode and build outputs
 __pycache__/
 *.py[cod]
-.venv/
 build/
 dist/
 *.egg-info/
-captures/
-data/
-.chrome-auto-runner/
+
+# Virtual environments
+.venv/
+venv/
+
+# Test, lint and type-check caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.tox/
+.nox/
+.coverage
+.coverage.*
+htmlcov/
+
+# Editor and OS files
+.idea/
+.vscode/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Runtime data and the local debug Chrome profile
+/captures/
+/data/
+/.chrome-auto-runner/
+
+# Logs
+*.log
