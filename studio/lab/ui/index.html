@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Auto Runner · 匹配节点工作台</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <header class="app-header">
+      <div>
+        <p class="eyebrow">AUTO RUNNER / NODE WORKBENCH</p>
+        <h1 id="pageTitle">项目工作台</h1>
+        <p id="pageSubtitle" class="subtitle">先创建或选择项目，再管理匹配节点与图片资源。</p>
+      </div>
+      <div id="workspaceActions" class="header-actions" hidden>
+        <button id="switchProject" class="secondary-button" type="button">切换项目</button>
+        <button id="openAssets" class="secondary-button" type="button">图片资源</button>
+        <button id="saveWorkspace" class="secondary-button" type="button">保存工作区</button>
+        <button id="validateWorkspace" class="secondary-button" type="button">校验配置</button>
+        <button id="exportConfig" class="primary-button" type="button">导出已保存配置</button>
+      </div>
+    </header>
+
+    <main id="projectHome" class="project-home">
+      <section class="project-intro" aria-labelledby="projectIntroTitle">
+        <p class="eyebrow">01 / 项目</p>
+        <h2 id="projectIntroTitle">从一个项目开始</h2>
+        <p>每个项目独立保存匹配节点、模板图片、测试画面和历史快照。新项目为空白工作区，不会继承其他项目的配置。</p>
+      </section>
+      <section class="panel project-create" aria-labelledby="createProjectTitle">
+        <h2 id="createProjectTitle">创建项目</h2>
+        <form id="createProjectForm" class="project-create-form">
+          <label for="projectName">项目名称<input id="projectName" name="name" maxlength="80" required placeholder="例如：游戏 A 自动化" autocomplete="off" /></label>
+          <button id="createProject" class="primary-button" type="submit">创建并进入</button>
+        </form>
+        <p id="projectError" class="project-error" role="alert" hidden></p>
+      </section>
+      <section aria-labelledby="projectListTitle">
+        <h2 id="projectListTitle" class="project-list-heading">已有项目</h2>
+        <div id="projectList" class="project-list" aria-live="polite"><p class="muted">正在加载项目…</p></div>
+      </section>
+    </main>
+
+    <main id="workspace" class="workspace" hidden>
+      <aside class="panel node-panel" aria-label="匹配节点列表">
+        <div class="panel-heading">
+          <div><h2>匹配节点</h2><p id="nodeCount" class="muted">加载中…</p></div>
+          <button id="addNode" class="primary-button" type="button">新增</button>
+        </div>
+        <label class="search-field">
+          <span>筛选节点</span>
+          <input id="nodeSearch" type="search" placeholder="名称、条件或状态" />
+        </label>
+        <div id="nodeList" class="node-list"></div>
+        <div class="architecture-note">
+          <strong>决策与执行分离</strong>
+          <p>条件层负责 OpenCV 识别；节点声明输入序列；执行层只负责安全地发送输入。</p>
+        </div>
+      </aside>
+
+      <section id="editorPanel" class="panel editor-panel" aria-label="匹配节点编辑"></section>
+      <aside id="inputPanel" class="panel input-panel" aria-label="模拟输入节点"></aside>
+    </main>
+
+    <dialog id="switchProjectDialog" class="switch-dialog" aria-labelledby="switchProjectTitle">
+      <div class="editor-section">
+        <h2 id="switchProjectTitle">离开当前项目？</h2>
+        <p class="section-help">当前项目有未保存的修改。返回项目列表会放弃这些修改，已保存的内容不受影响。</p>
+        <div class="header-actions">
+          <button id="cancelSwitchProject" class="secondary-button" type="button" autofocus>继续编辑</button>
+          <button id="confirmSwitchProject" class="primary-button" type="button">放弃修改并切换</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="assetDialog" class="asset-dialog" aria-labelledby="assetTitle">
+      <div class="asset-dialog-head">
+        <div><h2 id="assetTitle">图片资源</h2><p class="muted">查看模板与测试画面的引用关系；被节点引用的图片需先解除引用。</p></div>
+        <button id="closeAssets" class="secondary-button" type="button">关闭</button>
+      </div>
+      <div class="asset-toolbar">
+        <div class="segmented" role="group" aria-label="图片类型">
+          <button type="button" data-asset-kind="template">模板图片</button>
+          <button type="button" data-asset-kind="screenshot">测试画面</button>
+        </div>
+        <label><span class="sr-only">筛选图片</span><input id="assetSearch" type="search" placeholder="筛选文件名或路径" /></label>
+        <button id="assetUpload" class="secondary-button" type="button">上传图片</button>
+        <input id="assetUploadInput" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+      </div>
+      <div id="assetGrid" class="asset-grid"></div>
+    </dialog>
+
+    <dialog id="exportDialog" class="export-dialog" aria-labelledby="exportTitle">
+      <div class="asset-dialog-head">
+        <div><h2 id="exportTitle">导出配置 · v3</h2><p class="muted">完整契约可直接通过 runner.py --config 加载，无需手动合并；导出不会修改生产配置或发送输入。</p></div>
+        <div class="header-actions"><button id="downloadExport" class="primary-button" type="button">下载 JSON</button><button id="closeExport" class="secondary-button" type="button">关闭</button></div>
+      </div>
+      <pre id="exportPreview" class="export-preview"></pre>
+    </dialog>
+
+    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+    <script src="/app.js"></script>
+  </body>
+</html>
